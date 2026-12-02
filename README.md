@@ -689,6 +689,15 @@ and the UDisks2 unlocker, respectively.
 $ sudo dnf install clevis clevis-dracut clevis-udisks2 clevis-systemd clevis-luks
 ```
 
+### openSUSE
+
+This command installs the core Clevis commands, the Dracut, Systemd and LUKs unlockers,
+and the UDisks2 unlocker, respectively.
+
+```bash
+$ sudo zypper install clevis clevis-dracut clevis-udisks2 clevis-systemd clevis-luks
+```
+
 ## Manual compilation
 
 As remarked in the previous section, **it is suggested not to install Clevis directly**.

@@ -32,6 +32,15 @@ used to make sure that the needed packages to compile from source are installed:
 $ sudo dnf builddep clevis
 ```
 
+### openSUSE
+
+With the source repository enabled, the package build dependencies can be
+installed with:
+
+```
+$ sudo zypper source-install --build-deps-only clevis
+```
+
 # Building From Source
 
 ## Configuring the Build

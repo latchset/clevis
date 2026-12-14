@@ -50,7 +50,9 @@ void printUsage()
         << "\n"
         << SUMMARY << "\n"
         << "\n"
-        << "  -y              Skip the advertisement trust check\n"
+        << "  -y              Trust the advertisement without\n"
+        << "                  prompting; a pinned 'thp' is still\n"
+        << "                  verified\n"
         << "\n"
         << "This command uses the following configuration properties:\n"
         << "\n"
@@ -237,17 +239,29 @@ JsonPtr findExchangeKey(const json_t* jwks)
     return result;
 }
 
-bool verifyTrust(
+// The advertisement trust check.
+//
+// A thumbprint pinned in the configuration is ALWAYS verified, even
+// with -y: clevis luks regen (and edit) pass -y to run
+// non-interactively, and honoring the pin is what stops them from
+// rebinding to a different signer while the binding metadata still
+// shows the original 'thp'. -y only replaces the interactive prompt
+// that runs when no thumbprint is pinned, which is what automated
+// deployments need.
+void verifyTrust(
     const json_t* jwks, const std::string& thp, bool autoTrust)
 {
     auto verKeys = JoseWrapper::filterKeysByUse(jwks, "verify");
     if (json_array_size(verKeys.get()) == 0)
-        return false;
+        throw PinError("Advertisement is missing signing keys!");
 
-    if (autoTrust || thp == "any")
-        return true;
+    if (thp == "any")
+        return;
 
     if (thp.empty()) {
+        if (autoTrust)
+            return;
+
         std::cerr << "The advertisement contains the following "
                      "signing keys:\n\n";
         size_t idx;
@@ -262,13 +276,19 @@ bool verifyTrust(
         std::string ans;
         std::ifstream tty("/dev/tty");
         if (!tty)
-            return false;
+            throw PinError(
+                "Unable to open /dev/tty to ask for trust!");
         std::getline(tty, ans);
-        return !ans.empty() && (ans[0] == 'y' || ans[0] == 'Y');
+        if (ans.empty() || (ans[0] != 'y' && ans[0] != 'Y'))
+            throw PinError("Keys were not trusted!");
+        return;
     }
 
-    return JoseWrapper::thumbprintMatch(
-        verKeys.get(), thp, DEFAULT_THP_ALG);
+    if (!JoseWrapper::thumbprintMatch(
+            verKeys.get(), thp, DEFAULT_THP_ALG))
+        throw PinError(
+            "Trusted JWK '" + thp
+            + "' did not sign the advertisement!");
 }
 
 std::string readStdin()
@@ -489,10 +509,7 @@ int main(int argc, char* argv[])
                 jws.get(), verKeys.get(), true))
             throw PinError("Advertisement is missing signatures!");
 
-        if (!verifyTrust(
-                jwks.get(), config.thp, config.trust))
-            throw PinError(
-                "Advertisement trust check failed!");
+        verifyTrust(jwks.get(), config.thp, config.trust);
 
         auto tangEcPub = findExchangeKey(jwks.get());
         auto kid = JoseWrapper::thumbprint(

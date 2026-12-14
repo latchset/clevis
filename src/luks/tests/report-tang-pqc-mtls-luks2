@@ -21,7 +21,11 @@
 # (ECMR + ML-KEM) tang-pqc pin over mutual TLS: report must fetch the
 # advertisements presenting the client certificate (a bare fetch fails
 # against an mTLS-only server), rotating the server keys must be
-# reported, and report -r must regenerate the binding back to health.
+# reported, and -- since the binding pins the signer's thumbprint --
+# report -r must refuse to regenerate against the unexpected signer and
+# leave the binding intact. Re-pinning the rotated signer with clevis
+# luks edit, and regenerating through the report afterwards, both
+# preserve the (m)TLS configuration.
 #
 
 TEST="${0}"
@@ -108,6 +112,44 @@ regenerate_binding_through_report() {
     fi
 }
 
+expect_report_regen_refused() {
+    # report -r runs clevis luks regen, and regen must refuse to rebind
+    # to an advertisement the pinned signer did not sign.
+    if clevis luks report -q -r -d "${DEV}" -s "${SLOT}" \
+            2>"${TMP}/report-regen.stderr"; then
+        error "${TEST}: Report with regen should have failed: the pinned signer did not sign the advertisement."
+    fi
+    grep -q "did not sign the advertisement" "${TMP}/report-regen.stderr" \
+        || error "${TEST}: Expected the trust diagnostic, got:" \
+                 "$(cat "${TMP}/report-regen.stderr")"
+}
+
+current_signing_key_thumbprint() {
+    # The thumbprint of the signer currently advertised by the server;
+    # the fetch must present the client certificate against the
+    # mTLS-only server.
+    curl -sfg --cacert "${cacert}" --cert "${cert}" --key "${key}" \
+        "${url}/adv" \
+        | jose fmt --json=- -Og payload -SyOo- \
+        | jose jwk use --input=- --required --use=verify --output=- \
+        | jose jwk thp --input=- | head -n1
+}
+
+repin_binding() {
+    # Re-establish trust in the rotated signer by pinning its
+    # thumbprint through clevis luks edit, the operator workflow after
+    # a signing-key rotation. The (m)TLS options must be part of the
+    # updated configuration so that the re-pinned binding keeps
+    # speaking mutual TLS.
+    local cfg
+    cfg="$(printf '{"url":"%s","thp":"%s","cacert":"%s","cert":"%s","key":"%s"}' \
+           "${url}" "$(current_signing_key_thumbprint)" \
+           "${cacert}" "${cert}" "${key}")"
+    if ! clevis luks edit -d "${DEV}" -s "${SLOT}" -c "${cfg}"; then
+        error "${TEST}: Re-pinning the rotated signer should have succeeded."
+    fi
+}
+
 DEV="${TMP}/luks2-device"
 SLOT=1
 
@@ -125,7 +167,19 @@ tang_new_keys "${TMP}" "rotate-keys"
 expect_report_lists_rotation_of "${kid}"
 expect_report_lists_rotation_of "${kem_kid}"
 
-# Regenerating through the report restores a healthy binding; this
-# also exercises regen preserving the (m)TLS configuration.
+# Regenerating through the report must be refused: the advertisement
+# served under the pinned thumbprint advertises -- and is signed by --
+# the new signer only. The binding must be left intact, so the report
+# keeps listing the same rotated keys.
+expect_report_regen_refused
+expect_report_lists_rotation_of "${kid}"
+
+# Re-pinning the rotated signer restores a healthy binding; this also
+# exercises edit preserving the (m)TLS configuration.
+repin_binding
+expect_report_clean
+
+# Regenerating through the report keeps the binding healthy; this also
+# exercises regen preserving the (m)TLS configuration.
 regenerate_binding_through_report
 expect_report_clean

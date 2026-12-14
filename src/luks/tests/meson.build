@@ -108,6 +108,7 @@ if luksmeta_data.get('OLD_CRYPTSETUP') == '0'
   test('regen-inplace-tang-pqc-luks2', find_program('regen-inplace-tang-pqc-luks2'), env: env, timeout: 120)
   test('regen-inplace-tang-pqc-offline-luks2', find_program('regen-inplace-tang-pqc-offline-luks2'), env: env, timeout: 120)
   test('regen-inplace-tang-pqc-mtls-luks2', find_program('regen-inplace-tang-pqc-mtls-luks2'), env: env, timeout: 120)
+  test('regen-inplace-tang-pqc-unexpected-signer-luks2', find_program('regen-inplace-tang-pqc-unexpected-signer-luks2'), env: env, timeout: 120)
   test('report-tang-luks2', find_program('report-tang-luks2'), env: env, timeout: 120)
   test('report-tang-pqc-luks2', find_program('report-tang-pqc-luks2'), env: env, timeout: 210)
   test('report-tang-pqc-mtls-luks2', find_program('report-tang-pqc-mtls-luks2'), env: env, timeout: 210)

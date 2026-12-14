@@ -55,6 +55,10 @@ cfg="$(printf '{"url":"%s","thp":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}'
        "$url")"
 ! echo -n "fail" | clevis encrypt tang-pqc "$cfg"
 
+# Wrong thumbprint must fail with -y as well: auto-trust only skips the
+# interactive prompt, it never bypasses a pinned thumbprint.
+! echo -n "fail" | clevis encrypt tang-pqc "$cfg" -y
+
 # Tampered JWE must fail to decrypt.
 thp="$(jose jwk thp -i "$TMP/db/sig.jwk")"
 cfg="$(printf '{"url":"%s","thp":"%s"}' "$url" "$thp")"

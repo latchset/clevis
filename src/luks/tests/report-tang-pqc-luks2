@@ -20,8 +20,11 @@
 # Verifies `clevis luks report` on a LUKS2 device bound with the hybrid
 # (ECMR + ML-KEM) tang-pqc pin: a healthy binding reports no rotation,
 # rotating every server key reports both the ECMR key and the KEM key,
-# rotating only the KEM keys reports the KEM key alone, and report -r
-# regenerates the binding back to health.
+# and -- since the binding pins the signer's thumbprint -- report -r
+# must refuse to regenerate against the unexpected signer and leave the
+# binding intact. Re-pinning the rotated signer with clevis luks edit
+# restores a healthy binding, rotating only the KEM keys reports the
+# KEM key alone, and report -r regenerates the binding back to health.
 #
 
 TEST="${0}"
@@ -109,6 +112,38 @@ regenerate_binding_through_report() {
     fi
 }
 
+expect_report_regen_refused() {
+    # report -r runs clevis luks regen, and regen must refuse to rebind
+    # to an advertisement the pinned signer did not sign.
+    if clevis luks report -q -r -d "${DEV}" -s "${SLOT}" \
+            2>"${TMP}/report-regen.stderr"; then
+        error "${TEST}: Report with regen should have failed: the pinned signer did not sign the advertisement."
+    fi
+    grep -q "did not sign the advertisement" "${TMP}/report-regen.stderr" \
+        || error "${TEST}: Expected the trust diagnostic, got:" \
+                 "$(cat "${TMP}/report-regen.stderr")"
+}
+
+current_signing_key_thumbprint() {
+    # The thumbprint of the signer currently advertised by the server.
+    curl -sfg "${binding_url}/adv" \
+        | jose fmt --json=- -Og payload -SyOo- \
+        | jose jwk use --input=- --required --use=verify --output=- \
+        | jose jwk thp --input=- | head -n1
+}
+
+repin_binding() {
+    # Re-establish trust in the rotated signer by pinning its
+    # thumbprint through clevis luks edit, the operator workflow after
+    # a signing-key rotation.
+    local cfg
+    cfg="$(printf '{"url":"%s","thp":"%s"}' \
+           "${binding_url}" "$(current_signing_key_thumbprint)")"
+    if ! clevis luks edit -d "${DEV}" -s "${SLOT}" -c "${cfg}"; then
+        error "${TEST}: Re-pinning the rotated signer should have succeeded."
+    fi
+}
+
 rotate_all_keys() {
     tang_new_keys "${TMP}" "rotate-keys"
 }
@@ -144,8 +179,15 @@ rotate_all_keys
 expect_report_lists_rotation_of "${kid}"
 expect_report_lists_rotation_of "${kem_kid}"
 
-# Regenerating through the report restores a healthy binding.
-regenerate_binding_through_report
+# Regenerating through the report must be refused: the advertisement
+# served under the pinned thumbprint advertises -- and is signed by --
+# the new signer only. The binding must be left intact, so the report
+# keeps listing the same rotated keys.
+expect_report_regen_refused
+expect_report_lists_rotation_of "${kid}"
+
+# Re-pinning the rotated signer restores a healthy binding.
+repin_binding
 expect_report_clean
 
 # Rotating only the KEM keys reports the KEM key alone; the ECMR key is
@@ -153,6 +195,7 @@ expect_report_clean
 rotate_kem_keys_only
 expect_report_lists_rotation_of "$(kem_kid_of_binding)" "$(kid_of_binding)"
 
-# Regenerating through the report restores a healthy binding again.
+# Regenerating through the report restores a healthy binding again; the
+# pinned signer is unchanged by a KEM-only rotation.
 regenerate_binding_through_report
 expect_report_clean

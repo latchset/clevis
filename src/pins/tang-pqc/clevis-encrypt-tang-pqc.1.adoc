@@ -132,11 +132,16 @@ the same blinding mechanism as classical Tang.
 == OPTIONS
 
 * *-y* :
-  Automatically answer yes for all questions.  Use this option for skipping
-  the advertisement trust check.  This can be useful in automated deployments:
+  Automatically trust the keys in the advertisement instead of prompting.
+  This can be useful in automated deployments:
 
     $ clevis encrypt tang-pqc '{"url":"..."}' -y < PT > JWE
 
+  A *thp* pinned in the configuration is still verified with this option:
+  *-y* only replaces the interactive trust prompt, so an advertisement
+  signed by a key other than the pinned one is always rejected.  This is
+  also what lets *clevis luks regen* run non-interactively while keeping
+  the binding pinned to its trusted signer.
 
 == SEE ALSO
 

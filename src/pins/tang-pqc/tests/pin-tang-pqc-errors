@@ -68,6 +68,73 @@ adv_kem_pub="${TMP}/adv-kem.jws"
 tang_get_adv "${port}" "${adv_pub}"
 tang_pqc_get_adv_kem "${port}" "${adv_kem_pub}"
 
+# A non-HTTP(S) URL must be rejected at bind time, offline bindings
+# included: no fetch happens when the advertisements are pinned, so a
+# bad URL would only surface later as an unrecoverable slot.
+cfg="$(printf '{"url":"ftp://localhost:1","adv":"%s","adv_kem":"%s","alg":"ML-KEM-768"}' \
+       "${adv_pub}" "${adv_kem_pub}")"
+if echo -n "fail" | clevis encrypt tang-pqc "${cfg}" \
+        2>"${TMP}/stderr-scheme"; then
+    error "${TEST}: A non-HTTP(S) URL must be rejected."
+fi
+grep -q "must be an http:// or https:// URL" "${TMP}/stderr-scheme" \
+    || error "${TEST}: Expected the URL scheme diagnostic, got:" \
+             "$(cat "${TMP}/stderr-scheme")"
+
+# A schemeless URL must be rejected as well: relying on the client to
+# guess the scheme would store an ambiguous URL in the binding.
+cfg="$(printf '{"url":"localhost:1234","adv":"%s","adv_kem":"%s","alg":"ML-KEM-768"}' \
+       "${adv_pub}" "${adv_kem_pub}")"
+if echo -n "fail" | clevis encrypt tang-pqc "${cfg}" \
+        2>"${TMP}/stderr-schemeless"; then
+    error "${TEST}: A schemeless URL must be rejected."
+fi
+grep -q "must be an http:// or https:// URL" "${TMP}/stderr-schemeless" \
+    || error "${TEST}: Expected the URL scheme diagnostic, got:" \
+             "$(cat "${TMP}/stderr-schemeless")"
+
+# Members of the wrong JSON type must fail instead of being treated
+# as omitted: {"thp":123} used to bind as if no thumbprint was
+# pinned, and {"alg":768} as if the default algorithm was selected.
+cfg="$(printf '{"url":"%s","thp":123,"adv":"%s","adv_kem":"%s","alg":"ML-KEM-768"}' \
+       "$url" "${adv_pub}" "${adv_kem_pub}")"
+if echo -n "fail" | clevis encrypt tang-pqc "${cfg}" \
+        2>"${TMP}/stderr-thp"; then
+    error "${TEST}: A numeric thp must be rejected."
+fi
+grep -q "'thp' property must be a string" "${TMP}/stderr-thp" \
+    || error "${TEST}: Expected the thp type diagnostic, got:" \
+             "$(cat "${TMP}/stderr-thp")"
+
+cfg="$(printf '{"url":"%s","alg":768,"adv":"%s","adv_kem":"%s"}' \
+       "$url" "${adv_pub}" "${adv_kem_pub}")"
+if echo -n "fail" | clevis encrypt tang-pqc "${cfg}" \
+        2>"${TMP}/stderr-alg"; then
+    error "${TEST}: A numeric alg must be rejected."
+fi
+grep -q "'alg' property must be a string" "${TMP}/stderr-alg" \
+    || error "${TEST}: Expected the alg type diagnostic, got:" \
+             "$(cat "${TMP}/stderr-alg")"
+
+cfg='{"url":123}'
+if echo -n "fail" | clevis encrypt tang-pqc "${cfg}" \
+        2>"${TMP}/stderr-url"; then
+    error "${TEST}: A numeric url must be rejected."
+fi
+grep -q "'url' property must be a string" "${TMP}/stderr-url" \
+    || error "${TEST}: Expected the url type diagnostic, got:" \
+             "$(cat "${TMP}/stderr-url")"
+
+cfg="$(printf '{"url":"%s","adv":123,"adv_kem":"%s","alg":"ML-KEM-768"}' \
+       "$url" "${adv_kem_pub}")"
+if echo -n "fail" | clevis encrypt tang-pqc "${cfg}" \
+        2>"${TMP}/stderr-adv"; then
+    error "${TEST}: A numeric adv must be rejected."
+fi
+grep -q "'adv' property must be a string or an object" "${TMP}/stderr-adv" \
+    || error "${TEST}: Expected the adv type diagnostic, got:" \
+             "$(cat "${TMP}/stderr-adv")"
+
 priv_sig="${TMP}/priv-sig.jwk"
 priv_exc="${TMP}/priv-exc.jwk"
 jose jwk gen -i '{"alg":"ES512"}' -o "${priv_sig}"

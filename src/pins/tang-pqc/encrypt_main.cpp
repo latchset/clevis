@@ -113,55 +113,76 @@ Config parseConfig(const std::string& configStr, bool autoTrust)
     Config config;
     config.trust = autoTrust;
 
-    auto urlVal = json_string_value(json_object_get(cfg.get(), "url"));
+    // An optional string member: absent means omitted, but a member of
+    // the wrong JSON type must not silently degrade to "omitted" --
+    // {"thp":123} used to bind as if no thumbprint was pinned.
+    auto memberString = [&cfg](const char* name) -> std::string {
+        auto v = json_object_get(cfg.get(), name);
+        if (!v)
+            return {};
+        if (!json_is_string(v))
+            throw PinError(std::string("The '") + name
+                           + "' property must be a string");
+        return json_string_value(v);
+    };
+
+    auto urlVal = json_object_get(cfg.get(), "url");
     if (!urlVal)
         throw PinError("Missing the required 'url' property!");
-    config.url = urlVal;
+    if (!json_is_string(urlVal))
+        throw PinError("The 'url' property must be a string");
+    config.url = json_string_value(urlVal);
 
-    auto thpVal = json_string_value(json_object_get(cfg.get(), "thp"));
-    if (thpVal) {
-        config.thp = thpVal;
-        if (config.thp != "any")
-            validateBase64Url(config.thp, "thp");
-    }
+    // Validate the scheme even for offline bindings: no fetch happens
+    // when the advertisements are pinned, so a bad URL would only
+    // surface later as an unrecoverable slot.
+    if (config.url.rfind("http://", 0) != 0
+        && config.url.rfind("https://", 0) != 0)
+        throw PinError(
+            "The 'url' property must be an http:// or https:// URL");
 
-    auto cacertVal = json_string_value(
-        json_object_get(cfg.get(), "cacert"));
-    if (cacertVal)
-        config.tls.cacert = cacertVal;
+    config.thp = memberString("thp");
+    if (!config.thp.empty() && config.thp != "any")
+        validateBase64Url(config.thp, "thp");
 
-    auto certVal = json_string_value(
-        json_object_get(cfg.get(), "cert"));
-    if (certVal)
-        config.tls.cert = certVal;
-
-    auto keyVal = json_string_value(
-        json_object_get(cfg.get(), "key"));
-    if (keyVal)
-        config.tls.key = keyVal;
+    config.tls.cacert = memberString("cacert");
+    config.tls.cert = memberString("cert");
+    config.tls.key = memberString("key");
 
     auto adv = json_object_get(cfg.get(), "adv");
-    if (adv && json_is_object(adv)) {
-        config.inlineAdv = jsonDeepCopy(adv);
-        if (config.thp.empty())
-            config.thp = "any";
-    } else if (adv && json_is_string(adv)) {
-        config.advFile = json_string_value(adv);
-        if (config.thp.empty())
-            config.thp = "any";
+    if (adv) {
+        if (json_is_object(adv)) {
+            config.inlineAdv = jsonDeepCopy(adv);
+            if (config.thp.empty())
+                config.thp = "any";
+        } else if (json_is_string(adv)) {
+            config.advFile = json_string_value(adv);
+            if (config.thp.empty())
+                config.thp = "any";
+        } else {
+            throw PinError(
+                "The 'adv' property must be a string or an object");
+        }
     }
 
-    auto algVal = json_string_value(json_object_get(cfg.get(), "alg"));
+    auto algVal = json_object_get(cfg.get(), "alg");
     if (algVal) {
-        config.kemAlg = algVal;
+        if (!json_is_string(algVal))
+            throw PinError("The 'alg' property must be a string");
+        config.kemAlg = json_string_value(algVal);
         validateKemAlg(config.kemAlg);
     }
 
     auto advKem = json_object_get(cfg.get(), "adv_kem");
-    if (advKem && json_is_object(advKem)) {
-        config.inlineAdvKem = jsonDeepCopy(advKem);
-    } else if (advKem && json_is_string(advKem)) {
-        config.advKemFile = json_string_value(advKem);
+    if (advKem) {
+        if (json_is_object(advKem)) {
+            config.inlineAdvKem = jsonDeepCopy(advKem);
+        } else if (json_is_string(advKem)) {
+            config.advKemFile = json_string_value(advKem);
+        } else {
+            throw PinError(
+                "The 'adv_kem' property must be a string or an object");
+        }
     }
 
     return config;

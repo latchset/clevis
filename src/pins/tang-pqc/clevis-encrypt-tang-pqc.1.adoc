@@ -85,7 +85,8 @@ Providing only one of them will result in an error.
 This command uses the following configuration properties:
 
 * *url* (string) :
-  The base URL of the Tang server (REQUIRED)
+  The base URL of the Tang server (REQUIRED), as an *http://* or *https://*
+  URL
 
 * *alg* (string) :
   The KEM algorithm to use.  Supported values: *ML-KEM-512*, *ML-KEM-768*,

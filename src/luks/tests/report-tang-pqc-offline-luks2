@@ -1,0 +1,210 @@
+#!/bin/bash -x
+# vim: set ts=8 shiftwidth=4 softtabstop=4 expandtab smarttab colorcolumn=80:
+#
+# Copyright (c) 2026 Red Hat, Inc.
+# Author: Sergio Arroutbi <sarroutb@redhat.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+# Verifies `clevis luks report` on a LUKS2 device bound with the hybrid
+# (ECMR + ML-KEM) tang-pqc pin provisioned OFFLINE: rotating the server
+# keys is reported, and report -r must not replay the frozen
+# advertisement copies -- it must refresh them, so the rebound binding
+# carries fresh key IDs, keeps working offline, and reports healthy.
+# The refresh is anchored on the signing keys frozen in the binding, so
+# once the retired signer is pruned (post-grace cleanup), report -r must
+# refuse with a diagnostic and leave the binding intact.
+#
+
+TEST="${0}"
+. luks-common-test-functions
+. clevis-luks-common-functions
+
+# The tang-pqc test harness only exists when the pin was built; skip
+# cleanly instead of running with missing helper functions.
+if ! . tang-pqc-common-test-functions 2>/dev/null; then
+    skip_test "tang-pqc pin is not built; test skipped"
+fi
+
+KEM_ALG="ML-KEM-768"
+
+function on_exit() {
+    [ -d "${TMP}" ] || return 0
+    tang_stop "${TMP}"
+    rm -rf "${TMP}"
+}
+
+trap 'on_exit' EXIT
+
+TMP=$(mktemp -d)
+
+tang_pqc_sanity_check
+
+tang_run "${TMP}" sig exc
+port=$(tang_get_port "${TMP}")
+
+tang_pqc_check_version "${port}" \
+    || skip_test "Tang server does not support hybrid PQC"
+
+url="http://localhost:${port}"
+adv="${TMP}/adv.jws"
+adv_kem="${TMP}/adv-kem.jws"
+
+# Advertisements for offline provisioning.
+curl -sfo "${adv}" "${url}/adv"
+curl -sfo "${adv_kem}" "${url}/adv-kem?alg=${KEM_ALG}"
+
+bind_offline_pin() {
+    local cfg
+    cfg=$(printf '{"url":"%s","adv":"%s","adv_kem":"%s","alg":"%s"}' \
+          "${url}" "${adv}" "${adv_kem}" "${KEM_ALG}")
+    if ! clevis luks bind -f -d "${DEV}" tang-pqc "${cfg}" \
+            <<< "${DEFAULT_PASS}"; then
+        error "${TEST}: Offline bind with tang-pqc should have succeeded."
+    fi
+}
+
+kid_of_binding() {
+    clevis_luks_decode_jwe "$(clevis_luks_read_slot "${DEV}" "${SLOT}")" \
+        | jose fmt -j- -Og kid -u-
+}
+
+kem_kid_of_binding() {
+    clevis_luks_decode_jwe "$(clevis_luks_read_slot "${DEV}" "${SLOT}")" \
+        | jose fmt -j- -Og kem_kid -u-
+}
+
+report_quietly() {
+    clevis luks report -q -d "${DEV}" -s "${SLOT}"
+}
+
+expect_report_clean() {
+    if ! report_quietly; then
+        error "${TEST}: Report should have succeeded; no keys were rotated."
+    fi
+}
+
+expect_report_lists_rotation_of() {
+    local expected_kid="${1}"
+    local output
+    if output="$(report_quietly 2>/dev/null)"; then
+        error "${TEST}: Report should have indicated keys were rotated."
+    fi
+    if ! grep -q "${expected_kid}" <<< "${output}"; then
+        error "${TEST}: Report should have listed ${expected_kid}."
+    fi
+}
+
+expect_binding_decrypts() {
+    if ! clevis_luks_unlock_device_by_slot "${DEV}" "${SLOT}" >/dev/null; then
+        error "${TEST}: The binding in ${DEV}:${SLOT} should decrypt."
+    fi
+}
+
+expect_binding_pins_advertisements() {
+    # Offline capability must survive the refresh: the rebound binding
+    # still carries the (refreshed) advertisement copies.
+    local listing
+    if ! listing="$(clevis luks list -d "${DEV}" -s "${SLOT}")"; then
+        error "${TEST}: Unable to list the bindings in ${DEV}."
+    fi
+    grep -q '"adv":{"keys":' <<< "${listing}" \
+        || error "${TEST}: Listing is missing the pinned adv: [${listing}]."
+    grep -q '"adv_kem":{"keys":' <<< "${listing}" \
+        || error "${TEST}: Listing is missing the pinned adv_kem: [${listing}]."
+}
+
+rotate_all_keys() {
+    tang_new_keys "${TMP}" "rotate-keys"
+}
+
+prune_retired_signers() {
+    # Post-grace cleanup: remove the hidden signing keys, so the live
+    # advertisement is no longer signed by the keys frozen in the
+    # binding. The hidden exchange and KEM keys are kept, so the
+    # binding itself still decrypts.
+    local f alg
+    for f in "${TMP}"/db/.*.jwk; do
+        [ -f "${f}" ] || continue
+        alg="$(jose fmt -j "${f}" -Og alg -u- 2>/dev/null)" || alg=
+        if [ "${alg}" = "ES512" ]; then
+            rm -f "${f}"
+        fi
+    done
+}
+
+DEV="${TMP}/luks2-device"
+SLOT=1
+
+new_device "luks2" "${DEV}"
+bind_offline_pin
+
+# A healthy binding reports no rotation.
+expect_report_clean
+
+kid="$(kid_of_binding)"
+kem_kid="$(kem_kid_of_binding)"
+
+# Rotating every server key reports both the ECMR key and the KEM key.
+rotate_all_keys
+expect_report_lists_rotation_of "${kid}"
+expect_report_lists_rotation_of "${kem_kid}"
+
+# report -r must refresh the pinned copies instead of replaying them:
+# the rebinding succeeds and both key IDs actually change.
+if ! clevis luks report -q -r -d "${DEV}" -s "${SLOT}" \
+        2>"${TMP}/refresh.stderr"; then
+    error "${TEST}: Report with regen should have refreshed the binding:" \
+          "$(cat "${TMP}/refresh.stderr")"
+fi
+grep -q "Refreshing the advertisements pinned in the binding" \
+    "${TMP}/refresh.stderr" \
+    || error "${TEST}: Expected the refresh notice, got:" \
+             "$(cat "${TMP}/refresh.stderr")"
+
+refreshed_kid="$(kid_of_binding)"
+refreshed_kem_kid="$(kem_kid_of_binding)"
+if [ "${refreshed_kid}" = "${kid}" ]; then
+    error "${TEST}: The ECMR key ID must change after the refresh."
+fi
+if [ "${refreshed_kem_kid}" = "${kem_kid}" ]; then
+    error "${TEST}: The KEM key ID must change after the refresh."
+fi
+
+# The refreshed binding is healthy, still works offline, and decrypts.
+expect_report_clean
+expect_binding_pins_advertisements
+expect_binding_decrypts
+
+# Past the rotation grace the refresh must be refused: the live
+# advertisement is no longer signed by the keys frozen in the binding.
+rotate_all_keys
+prune_retired_signers
+expect_report_lists_rotation_of "$(kid_of_binding)"
+expect_report_lists_rotation_of "$(kem_kid_of_binding)"
+
+if clevis luks report -q -r -d "${DEV}" -s "${SLOT}" \
+        2>"${TMP}/blocked.stderr"; then
+    error "${TEST}: Report with regen must fail past the rotation grace."
+fi
+grep -q "not signed by the keys pinned in the binding" \
+    "${TMP}/blocked.stderr" \
+    || error "${TEST}: Expected the refresh refusal diagnostic, got:" \
+             "$(cat "${TMP}/blocked.stderr")"
+
+# The refused refresh must leave the binding intact.
+if [ "$(kid_of_binding)" != "${refreshed_kid}" ]; then
+    error "${TEST}: The binding must be left intact by the refused refresh."
+fi
+expect_binding_decrypts

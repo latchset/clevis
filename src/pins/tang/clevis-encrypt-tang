@@ -151,6 +151,21 @@ if ! jwks="$(jose fmt --json="${jws}" -Og payload -SyOg keys \
     exit 1
 fi
 
+### Check advertisement keys are public: private key material would
+### be copied verbatim into the JWE header, which is stored in
+### cleartext in the LUKS metadata, so reject it before a binding is
+### written (RFC 7517/7518 private members: 'd', 'p', 'q', 'dp',
+### 'dq', 'qi', 'oth', symmetric 'k', and jose's AKP 'priv').
+jwk=
+while IFS= read -r jwk && [ -n "${jwk}" ]; do
+    for member in d p q dp dq qi oth k priv; do
+        if jose fmt --json="${jwk}" -Og "${member}" -o- >/dev/null 2>&1; then
+            echo "Advertisement contains private key material ('${member}')!" >&2
+            exit 1
+        fi
+    done
+done < <(jose fmt --json="${jws}" -Og payload -SyOg keys -Af- 2>/dev/null)
+
 ### Check advertisement validity
 ver="$(jose jwk use -i- -r -u verify -o- <<< "$jwks")"
 if ! jose jws ver -i "$jws" -k- -a <<< "$ver"; then

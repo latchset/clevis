@@ -59,6 +59,67 @@ cfg="$(printf '{"url":"%s","thp":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}'
 # interactive prompt, it never bypasses a pinned thumbprint.
 ! echo -n "fail" | clevis encrypt tang-pqc "$cfg" -y
 
+# Advertisements are public by definition: private key material would
+# be copied verbatim into the JWE header, which is stored in cleartext
+# in the LUKS metadata, so the pin must reject it before a binding is
+# written. Fetch public advertisements for the mixed cases.
+adv_pub="${TMP}/adv.jws"
+adv_kem_pub="${TMP}/adv-kem.jws"
+tang_get_adv "${port}" "${adv_pub}"
+tang_pqc_get_adv_kem "${port}" "${adv_kem_pub}"
+
+priv_sig="${TMP}/priv-sig.jwk"
+priv_exc="${TMP}/priv-exc.jwk"
+jose jwk gen -i '{"alg":"ES512"}' -o "${priv_sig}"
+jose jwk gen -i '{"alg":"ECMR"}' -o "${priv_exc}"
+# key_ops is dropped on purpose: the private keys must be usable as
+# verify/deriveKey keys, so that with the check reverted the binding
+# keeps succeeding -- and leaking -- instead of failing for an
+# unrelated reason.
+jose fmt -j "${priv_sig}" -Od key_ops -o "${priv_sig}"
+jose fmt -j "${priv_exc}" -Od key_ops -o "${priv_exc}"
+printf '{"keys":[%s,%s]}' "$(cat "${priv_sig}")" "$(cat "${priv_exc}")" \
+    > "${TMP}/priv-adv.json"
+
+# A bare advertisement carrying private keys must be rejected.
+cfg="$(printf '{"url":"%s","adv":"%s","adv_kem":"%s"}' \
+       "${url}" "${TMP}/priv-adv.json" "${adv_kem_pub}")"
+if echo -n "fail" | clevis encrypt tang-pqc "${cfg}" \
+        2>"${TMP}/stderr-priv"; then
+    error "${TEST}: An advertisement with private key material must be rejected."
+fi
+grep -q "private key material ('d')" "${TMP}/stderr-priv" \
+    || error "${TEST}: Expected the private key diagnostic, got:" \
+             "$(cat "${TMP}/stderr-priv")"
+
+# A KEM advertisement carrying a private ML-KEM key must be rejected.
+jose jwk gen -i '{"alg":"ML-KEM-768"}' -o "${TMP}/priv-kem.jwk"
+printf '{"keys":[%s]}' "$(cat "${TMP}/priv-kem.jwk")" \
+    > "${TMP}/priv-adv-kem.json"
+cfg="$(printf '{"url":"%s","adv":"%s","adv_kem":"%s"}' \
+       "${url}" "${adv_pub}" "${TMP}/priv-adv-kem.json")"
+if echo -n "fail" | clevis encrypt tang-pqc "${cfg}" \
+        2>"${TMP}/stderr-priv-kem"; then
+    error "${TEST}: A KEM advertisement with private key material must be rejected."
+fi
+grep -q "private key material ('priv')" "${TMP}/stderr-priv-kem" \
+    || error "${TEST}: Expected the private key diagnostic, got:" \
+             "$(cat "${TMP}/stderr-priv-kem")"
+
+# The rejection applies to signed advertisements too: the payload is
+# what gets stored in the JWE header.
+jose jws sig -I "${TMP}/priv-adv.json" -k "${priv_sig}" \
+    -o "${TMP}/priv-adv.jws"
+cfg="$(printf '{"url":"%s","adv":"%s","adv_kem":"%s"}' \
+       "${url}" "${TMP}/priv-adv.jws" "${adv_kem_pub}")"
+if echo -n "fail" | clevis encrypt tang-pqc "${cfg}" \
+        2>"${TMP}/stderr-priv-jws"; then
+    error "${TEST}: A signed advertisement with private key material must be rejected."
+fi
+grep -q "private key material ('d')" "${TMP}/stderr-priv-jws" \
+    || error "${TEST}: Expected the private key diagnostic, got:" \
+             "$(cat "${TMP}/stderr-priv-jws")"
+
 # Tampered JWE must fail to decrypt.
 thp="$(jose jwk thp -i "$TMP/db/sig.jwk")"
 cfg="$(printf '{"url":"%s","thp":"%s"}' "$url" "$thp")"

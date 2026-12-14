@@ -276,6 +276,52 @@ static void testThumbprintMatch()
           "unparseable entries are skipped while matching");
 }
 
+static void testAssertPublicKeys()
+{
+    std::cerr << "== testAssertPublicKeys ==\n";
+    auto key1 = JoseWrapper::generateKey(
+        "{\"alg\":\"ECMR\",\"crv\":\"P-256\"}");
+    auto key2 = JoseWrapper::generateKey(
+        "{\"alg\":\"ECMR\",\"crv\":\"P-256\"}");
+    auto pub1 = JoseWrapper::publicKey(key1.get());
+    auto pub2 = JoseWrapper::publicKey(key2.get());
+
+    // A public key set passes.
+    auto pubSet = makeJsonPtr(json_pack("{s:[O,O]}",
+        "keys", pub1.get(), pub2.get()));
+    JoseWrapper::assertPublicKeys(pubSet.get(), "test");
+    check(true, "public key set accepted");
+
+    // A bare key (not a set) is checked too.
+    JoseWrapper::assertPublicKeys(pub1.get(), "test");
+    check(true, "bare public key accepted");
+
+    // Any private member in any key rejects the whole set.
+    auto privSet = makeJsonPtr(json_pack("{s:[O,O]}",
+        "keys", pub1.get(), key2.get()));
+    check(rejects([&] {
+        JoseWrapper::assertPublicKeys(privSet.get(), "test");
+    }), "set with a private EC key rejected");
+
+    auto kemPriv = JoseWrapper::generateKey(
+        "{\"alg\":\"ML-KEM-768\"}");
+    auto kemSet = makeJsonPtr(json_pack("{s:[O]}",
+        "keys", kemPriv.get()));
+    check(rejects([&] {
+        JoseWrapper::assertPublicKeys(kemSet.get(), "test");
+    }), "set with a private AKP key rejected");
+
+    // key_ops is irrelevant to the check: a private key that claims
+    // verify/deriveKey uses is still private material.
+    auto stripped = jsonDeepCopy(kemPriv.get());
+    json_object_del(stripped.get(), "key_ops");
+    auto strippedSet = makeJsonPtr(json_pack("{s:[O]}",
+        "keys", stripped.get()));
+    check(rejects([&] {
+        JoseWrapper::assertPublicKeys(strippedSet.get(), "test");
+    }), "key_ops does not launder private material");
+}
+
 static void testJweFromCompactExactSegments()
 {
     std::cerr << "== testJweFromCompactExactSegments ==\n";
@@ -322,6 +368,7 @@ int main()
     testThumbprint();
     testThumbprintRejectsInvalidKey();
     testThumbprintMatch();
+    testAssertPublicKeys();
     testJweFromCompactExactSegments();
     testFilterKeysByUse();
 

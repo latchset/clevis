@@ -78,6 +78,15 @@ public:
     static JsonPtr filterKeysByUse(
         const json_t* keys, const std::string& use);
 
+    // Advertisements are public by definition: a JWK carrying private
+    // key material would be copied verbatim into the JWE protected
+    // header -- stored in cleartext in the LUKS metadata -- so reject
+    // the whole key set before a binding is written. Covers the
+    // RFC 7517/7518 private members ('d', 'p', 'q', 'dp', 'dq', 'qi',
+    // 'oth', symmetric 'k') and jose's AKP 'priv'.
+    static void assertPublicKeys(
+        const json_t* keys, const char* description);
+
     static std::string jweToCompact(const json_t* jwe);
     static JsonPtr jweFromCompact(const std::string& compact);
 

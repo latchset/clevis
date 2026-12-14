@@ -110,6 +110,9 @@ feeds back from the advertisements stored in a binding, so that an
 offline-provisioned binding can also be regenerated offline.  Advertisements
 fetched from the server are always required to be signed: the bare key-set
 form is only accepted for advertisements provided in the configuration.
+Only public keys are accepted: the advertisements are stored in the JWE
+header, which is kept in cleartext in the LUKS metadata, so an advertisement
+carrying private key material is rejected before a binding is written.
 
 == CRYPTOGRAPHIC DETAILS
 

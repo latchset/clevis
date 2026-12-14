@@ -283,6 +283,37 @@ JsonPtr JoseWrapper::filterKeysByUse(
     return filtered;
 }
 
+void JoseWrapper::assertPublicKeys(
+    const json_t* keys, const char* description)
+{
+    static const char* const privateMembers[] = {
+        "d", "p", "q", "dp", "dq", "qi", "oth", "k", "priv"
+    };
+
+    auto set = const_cast<json_t*>(keys);
+    auto keysArray = json_object_get(set, "keys");
+    if (!keysArray)
+        keysArray = set;
+
+    auto checkKey = [&](json_t* key) {
+        for (auto member : privateMembers) {
+            if (json_object_get(key, member))
+                throw PinError(std::string(description)
+                    + " contains private key material ('"
+                    + member + "')");
+        }
+    };
+
+    if (json_is_array(keysArray)) {
+        size_t idx;
+        json_t* key;
+        json_array_foreach(keysArray, idx, key)
+            checkKey(key);
+    } else if (json_is_object(keysArray)) {
+        checkKey(keysArray);
+    }
+}
+
 std::string JoseWrapper::jweToCompact(const json_t* jwe)
 {
     auto prot = json_string_value(

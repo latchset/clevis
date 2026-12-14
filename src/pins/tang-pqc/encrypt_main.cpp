@@ -503,6 +503,12 @@ int main(int argc, char* argv[])
             ? JoseWrapper::jwsPayload(jws.get())
             : jsonDeepCopy(jws.get());
 
+        // Reject private key material before anything is bound: the
+        // advertisement is persisted in the JWE header, which is
+        // stored in cleartext in the LUKS metadata.
+        JoseWrapper::assertPublicKeys(
+            jwks.get(), "Advertisement");
+
         auto verKeys = JoseWrapper::filterKeysByUse(
             jwks.get(), "verify");
         if (advSigned && !JoseWrapper::jwsVerify(
@@ -564,6 +570,10 @@ int main(int argc, char* argv[])
         auto kemJwks = kemSigned
             ? JoseWrapper::jwsPayload(kemJws.get())
             : jsonDeepCopy(kemJws.get());
+
+        JoseWrapper::assertPublicKeys(
+            kemJwks.get(), "KEM advertisement");
+
         auto tangKemPub = findKemKey(kemJwks.get(), config.kemAlg);
         if (!tangKemPub)
             throw PinError(

@@ -266,9 +266,14 @@ report_refresh_offline_adv() {
         # Refresh every child that pins offline advertisement copies;
         # children the refresh does not apply to keep their current
         # configuration. A child whose refresh cannot be trusted blocks
-        # the whole rebinding.
+        # the whole rebinding. When no child was refreshed, the
+        # refresh does not apply to the policy as a whole: return
+        # non-applicable so report -r falls through to a plain regen
+        # -- clevis luks edit would refuse the unchanged configuration
+        # as a no-op.
         local -A cfg_groups=
         local pin_order=""
+        local any_refreshed=0
         local jwe child_pin_cfg child_pin child_cfg child_rc
         for jwe in $(jose fmt --json="${content}" --get jwe --foreach=- \
                      | sed -e 's/"//g'); do
@@ -288,6 +293,7 @@ report_refresh_offline_adv() {
             fi
             if [ "${child_rc}" = "0" ]; then
                 child_cfg="${REPORT_REFRESH_CFG}"
+                any_refreshed=1
             fi
 
             if [ -z "${cfg_groups[${child_pin}]+x}" ]; then
@@ -297,6 +303,8 @@ report_refresh_offline_adv() {
                 cfg_groups["${child_pin}"]="${cfg_groups[${child_pin}]},${child_cfg}"
             fi
         done
+
+        [ "${any_refreshed}" = "1" ] || return 1
 
         local p first=1
         REPORT_REFRESH_CFG="{\"t\":${t},\"pins\":{"

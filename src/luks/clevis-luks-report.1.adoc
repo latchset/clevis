@@ -36,10 +36,19 @@ the rotated key IDs.  For such bindings, *-r* refreshes the pinned copies
 instead: fresh advertisements are fetched from the server and verified against
 the signing keys frozen in the binding -- which is possible only while the
 rotation grace lasts -- and the binding is re-provisioned against the fresh
-keys.  Once the retired signer is no longer available to sign the fresh
-advertisement, the refresh is refused with a diagnostic and the binding is
-left intact; re-provision it with freshly fetched advertisements
-(*clevis luks edit*) instead.
+keys.  In an *sss* policy the refresh is applied per child: every
+_tang-pqc_ child pinning advertisement copies is refreshed on its own, and a
+child whose refresh cannot be trusted blocks the whole rebinding.  Once the
+retired signer is no longer available to sign the fresh advertisement, the
+refresh is refused with a diagnostic and the binding is left intact;
+re-provision it with freshly fetched advertisements (*clevis luks edit*)
+instead.
+
+Success of *-r* is conditional: the rebinding must actually replace every key
+ID the report flagged as rotated.  A rebinding that keeps a flagged key ID --
+one that replays frozen advertisement copies, or one fed a stale (but validly
+signed) KEM advertisement, for instance through a caching proxy -- fails with
+a diagnostic instead of reporting success.
 
 == EXAMPLE
 

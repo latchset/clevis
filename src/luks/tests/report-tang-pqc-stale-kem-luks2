@@ -1,0 +1,309 @@
+#!/bin/bash -x
+# vim: set ts=8 shiftwidth=4 softtabstop=4 expandtab smarttab colorcolumn=80:
+#
+# Copyright (c) 2026 Red Hat, Inc.
+# Author: Sergio Arroutbi <sarroutb@redhat.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+# Verifies that `clevis luks report -r` success requires the reported
+# stale keys to be actually replaced. A caching proxy in front of the
+# Tang server serves a stale (but validly signed) KEM advertisement to
+# the refresh -- while the report's own detection still sees the fresh
+# one -- so the rebinding updates the EC key but retains the rotated
+# KEM key: that must fail the report -r invocation instead of
+# reporting success. Once the cache carries the current content, the
+# same flow heals the binding.
+#
+
+TEST="${0}"
+. luks-common-test-functions
+. clevis-luks-common-functions
+
+# The tang-pqc test harness only exists when the pin was built; skip
+# cleanly instead of running with missing helper functions.
+if ! . tang-pqc-common-test-functions 2>/dev/null; then
+    skip_test "tang-pqc pin is not built; test skipped"
+fi
+
+KEM_ALG="ML-KEM-768"
+
+function on_exit() {
+    [ -n "${RELAY_PID}" ] && kill -9 "${RELAY_PID}" 2>/dev/null || :
+    [ -d "${TMP}" ] || return 0
+    tang_stop "${TMP}"
+    rm -rf "${TMP}"
+    return 0
+}
+
+trap 'on_exit' EXIT
+
+TMP=$(mktemp -d)
+RELAY_PID=
+
+tang_pqc_sanity_check
+command -v python3 >/dev/null 2>&1 \
+    || skip_test "stale KEM advertisement test needs python3"
+
+tang_run "${TMP}" sig exc
+port=$(tang_get_port "${TMP}")
+
+tang_pqc_check_version "${port}" \
+    || skip_test "Tang server does not support hybrid PQC"
+
+server_url="http://localhost:${port}"
+
+# Advertisements for offline provisioning (era 1: signer A, EC E0,
+# KEM K0).
+adv="${TMP}/adv.jws"
+adv_kem="${TMP}/adv-kem.jws"
+curl -sfo "${adv}" "${server_url}/adv"
+curl -sfo "${adv_kem}" "${server_url}/adv-kem?alg=${KEM_ALG}"
+
+# The caching proxy: everything is forwarded, except the KEM
+# advertisement LISTING (/adv-kem?alg=...), which is served from the
+# cache file -- but only for the single fetch that follows a
+# thumbprint-addressed /adv/<thp> request. Only the refresh flow
+# fetches /adv/<thp>, so the report's own detection always sees the
+# fresh listing while the refresh gets the stale copy.
+cache="${TMP}/cache-adv-kem.jws"
+arm="${TMP}/cache-armed"
+: > "${arm}"
+relay_py="${TMP}/relay.py"
+cat > "${relay_py}" <<'PYEOF'
+import sys
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+upstream, cache, armfile, portfile = sys.argv[1:5]
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def _file(self, path):
+        with open(path, 'rb') as f:
+            body = f.read()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _relay(self):
+        length = int(self.headers.get('Content-Length') or 0)
+        body = self.rfile.read(length) if length else None
+        request = urllib.request.Request(
+            upstream + self.path, data=body, method=self.command)
+        if self.headers.get('Content-Type'):
+            request.add_header('Content-Type',
+                               self.headers['Content-Type'])
+        try:
+            with urllib.request.urlopen(request) as response:
+                status = response.status
+                data = response.read()
+                ctype = response.headers.get('Content-Type',
+                                             'application/json')
+        except urllib.error.HTTPError as error:
+            status = error.code
+            data = error.read()
+            ctype = 'application/json'
+        self.send_response(status)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path.startswith('/adv/') and len(self.path) > 5:
+            # Only the refresh flow fetches the thumbprint-addressed
+            # advertisement: arm the stale cache for the KEM listing
+            # that follows.
+            open(armfile, 'w').write('1')
+            self._relay()
+            return
+        if self.path.startswith('/adv-kem?'):
+            try:
+                armed = open(armfile).read().strip() == '1'
+            except OSError:
+                armed = False
+            if armed:
+                # Serve the stale copy once, then disarm so the next
+                # report run sees fresh listings again.
+                open(armfile, 'w').write('0')
+                self._file(cache)
+                return
+        self._relay()
+
+    def do_POST(self):
+        self._relay()
+
+    def log_message(self, *_args):
+        pass
+
+
+server = ThreadingHTTPServer(('localhost', 0), Handler)
+with open(portfile, 'w') as f:
+    f.write(str(server.server_port))
+server.serve_forever()
+PYEOF
+
+relay_portfile="${TMP}/relay.port"
+rm -f "${relay_portfile}"
+python3 "${relay_py}" "${server_url}" "${cache}" "${arm}" \
+        "${relay_portfile}" >/dev/null 2>&1 &
+RELAY_PID=$!
+for _ in $(seq 1 50); do
+    [ -s "${relay_portfile}" ] && break
+    sleep 0.1
+done
+relay_port="$(cat "${relay_portfile}")"
+binding_url="http://localhost:${relay_port}"
+
+kid_of_binding() {
+    clevis_luks_decode_jwe "$(clevis_luks_read_slot "${DEV}" "${SLOT}")" \
+        | jose fmt -j- -Og kid -u-
+}
+
+kem_kid_of_binding() {
+    clevis_luks_decode_jwe "$(clevis_luks_read_slot "${DEV}" "${SLOT}")" \
+        | jose fmt -j- -Og kem_kid -u-
+}
+
+report_quietly() {
+    clevis luks report -q -d "${DEV}" -s "${SLOT}"
+}
+
+expect_report_clean() {
+    if ! report_quietly; then
+        error "${TEST}: Report should have succeeded."
+    fi
+}
+
+expect_report_lists_rotation_of() {
+    local expected_kid="${1}"
+    local output
+    if output="$(report_quietly 2>/dev/null)"; then
+        error "${TEST}: Report should have indicated keys were rotated."
+    fi
+    if ! grep -q "${expected_kid}" <<< "${output}"; then
+        error "${TEST}: Report should have listed ${expected_kid}."
+    fi
+}
+
+expect_binding_decrypts() {
+    if ! clevis_luks_unlock_device_by_slot "${DEV}" "${SLOT}" >/dev/null; then
+        error "${TEST}: The binding in ${DEV}:${SLOT} should decrypt."
+    fi
+}
+
+rotate_signing_and_exchange_keys() {
+    mv -f "${TMP}/db/sig.jwk" "${TMP}/db/.sig.jwk"
+    mv -f "${TMP}/db/exc.jwk" "${TMP}/db/.exc.jwk"
+    # Record the advertised KEM keys to keep. Note: globs do not
+    # expand in assignment context, so enumerate them in a loop.
+    local old_kems="" f alg
+    for f in "${TMP}"/db/*.jwk; do
+        alg="$(jose fmt -j "${f}" -Og alg -u- 2>/dev/null)" || alg=
+        case "${alg}" in ML-KEM-*) old_kems="${old_kems} ${f}" ;; esac
+    done
+    "${TANGD_KEYGEN}" "${TMP}/db" sig exc
+    # Drop only the KEM keys tangd-keygen just created, so the
+    # originals stay the only advertised ones.
+    for f in "${TMP}"/db/*.jwk; do
+        case " ${old_kems} " in *" ${f} "*) continue ;; esac
+        alg="$(jose fmt -j "${f}" -Og alg -u- 2>/dev/null)" || alg=
+        case "${alg}" in ML-KEM-*) rm -f "${f}";; esac
+    done
+    return 0
+}
+
+rotate_kem_keys_only() {
+    # Hide the advertised KEM keys and create a fresh one, keeping the
+    # signing and exchange keys in place.
+    local f alg
+    for f in "${TMP}"/db/*.jwk; do
+        alg="$(jose fmt -j "${f}" -Og alg -u- 2>/dev/null)" || alg=
+        case "${alg}" in
+        ML-KEM-*) mv "${f}" "${TMP}/db/.rotated-$(basename "${f}")" ;;
+        esac
+    done
+    jose jwk gen -i "{\"alg\":\"${KEM_ALG}\"}" \
+        -o "${TMP}/db/rotated-kem.jwk"
+}
+
+DEV="${TMP}/luks2-device"
+SLOT=1
+
+new_device "luks2" "${DEV}"
+cfg=$(printf '{"url":"%s","adv":"%s","adv_kem":"%s","alg":"%s"}' \
+       "${binding_url}" "${adv}" "${adv_kem}" "${KEM_ALG}")
+if ! clevis luks bind -f -d "${DEV}" tang-pqc "${cfg}" \
+        <<< "${DEFAULT_PASS}"; then
+    error "${TEST}: Offline bind with tang-pqc should have succeeded."
+fi
+
+kid="$(kid_of_binding)"
+kem_kid="$(kem_kid_of_binding)"
+
+# Era 2: the signing and exchange keys rotate, the KEM key stays. The
+# proxy caches this listing (validly signed by the new signer).
+rotate_signing_and_exchange_keys
+curl -sfo "${cache}" "${server_url}/adv-kem?alg=${KEM_ALG}"
+
+# Era 3: the KEM key rotates as well.
+rotate_kem_keys_only
+
+# The report's detection sees the fresh listing and flags both the
+# rotated EC key and the rotated KEM key.
+expect_report_lists_rotation_of "${kid}"
+expect_report_lists_rotation_of "${kem_kid}"
+
+# report -r must not report success: the refresh is fed the stale KEM
+# advertisement (validly signed by the current signer), so the
+# rebinding updates the EC key but retains the rotated KEM key.
+if clevis luks report -q -r -d "${DEV}" -s "${SLOT}" \
+        2>"${TMP}/stale.stderr"; then
+    error "${TEST}: Report with regen must fail when the stale KEM key is retained."
+fi
+grep -q "did not replace the reported rotated keys" "${TMP}/stale.stderr" \
+    || error "${TEST}: Expected the retained-key diagnostic, got:" \
+             "$(cat "${TMP}/stale.stderr")"
+grep -q "${kem_kid}" "${TMP}/stale.stderr" \
+    || error "${TEST}: The diagnostic should name the retained key:" \
+             "$(cat "${TMP}/stale.stderr")"
+
+# The EC key was replaced, the rotated KEM key was retained, and the
+# binding still decrypts.
+[ "$(kid_of_binding)" != "${kid}" ] \
+    || error "${TEST}: The EC key ID should have been updated."
+[ "$(kem_kid_of_binding)" = "${kem_kid}" ] \
+    || error "${TEST}: The stale KEM key should have been retained here."
+expect_binding_decrypts
+
+# Once the cache carries the current content, the same flow heals the
+# binding: the retained KEM key is reported, the refresh replaces it,
+# and report -r succeeds.
+curl -sfo "${cache}" "${server_url}/adv-kem?alg=${KEM_ALG}"
+expect_report_lists_rotation_of "${kem_kid}"
+if ! clevis luks report -q -r -d "${DEV}" -s "${SLOT}" \
+        2>"${TMP}/heal.stderr"; then
+    error "${TEST}: Report with regen should have healed the binding:" \
+          "$(cat "${TMP}/heal.stderr")"
+fi
+[ "$(kem_kid_of_binding)" != "${kem_kid}" ] \
+    || error "${TEST}: The KEM key ID should have been replaced."
+expect_report_clean
+expect_binding_decrypts

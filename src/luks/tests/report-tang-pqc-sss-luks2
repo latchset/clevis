@@ -1,0 +1,230 @@
+#!/bin/bash -x
+# vim: set ts=8 shiftwidth=4 softtabstop=4 expandtab smarttab colorcolumn=80:
+#
+# Copyright (c) 2026 Red Hat, Inc.
+# Author: Sergio Arroutbi <sarroutb@redhat.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+# Verifies `clevis luks report` on a LUKS2 device bound with an sss
+# policy of two tang-pqc children -- one provisioned live, one
+# provisioned offline: rotating the offline child's server is
+# reported, and report -r must refresh that child's frozen
+# advertisement copies (verified against the keys frozen in the child)
+# instead of replaying them, so the child's key IDs actually change
+# and the report comes back clean. Past the rotation grace the refresh
+# must be refused with a diagnostic and the binding left intact.
+#
+
+TEST="${0}"
+. luks-common-test-functions
+. clevis-luks-common-functions
+
+# The tang-pqc test harness only exists when the pin was built; skip
+# cleanly instead of running with missing helper functions.
+if ! . tang-pqc-common-test-functions 2>/dev/null; then
+    skip_test "tang-pqc pin is not built; test skipped"
+fi
+
+KEM_ALG="ML-KEM-512"
+
+function on_exit() {
+    local d
+    for d in "${TMP1}" "${TMP2}"; do
+        [ -d "${d}" ] || continue
+        tang_stop "${d}"
+    done
+    [ -d "${TMP}" ] && rm -rf "${TMP}"
+    return 0
+}
+
+trap 'on_exit' EXIT
+
+TMP=$(mktemp -d)
+TMP1=$(mktemp -d)
+TMP2=$(mktemp -d)
+
+tang_pqc_sanity_check
+
+tang_run "${TMP1}" sig exc
+tang_run "${TMP2}" sig exc
+port1=$(tang_get_port "${TMP1}")
+port2=$(tang_get_port "${TMP2}")
+
+tang_pqc_check_version "${port1}" \
+    || skip_test "Tang server does not support hybrid PQC"
+tang_pqc_check_version "${port2}" \
+    || skip_test "Tang server does not support hybrid PQC"
+
+url1="http://localhost:${port1}"
+url2="http://localhost:${port2}"
+adv2="${TMP2}/adv.jws"
+adv_kem2="${TMP2}/adv-kem.jws"
+curl -sfo "${adv2}" "${url2}/adv"
+curl -sfo "${adv_kem2}" "${url2}/adv-kem?alg=${KEM_ALG}"
+
+thp1="$(jose jwk thp -i "${TMP1}/db/sig.jwk")"
+
+bind_sss_policy() {
+    local cfg
+    # ML-KEM-512 keeps both children small enough that the sss token
+    # fits the LUKS2 JSON metadata area: the sss wrapper base64-encodes
+    # the child JWEs, and the offline child also carries its
+    # advertisements, so ML-KEM-768 would overflow the header.
+    cfg=$(printf '{"t":1,"pins":{"tang-pqc":[{"url":"%s","thp":"%s","alg":"%s"},{"url":"%s","adv":"%s","adv_kem":"%s","alg":"%s"}]}}' \
+          "${url1}" "${thp1}" "${KEM_ALG}" "${url2}" "${adv2}" "${adv_kem2}" "${KEM_ALG}")
+    if ! clevis luks bind -f -d "${DEV}" sss "${cfg}" \
+            <<< "${DEFAULT_PASS}"; then
+        error "${TEST}: SSS bind should have succeeded."
+    fi
+}
+
+# child_jwe() prints the compact JWE of the Nth (1-based) sss child.
+child_jwe() {
+    local index="${1}"
+    clevis_luks_decode_jwe "$(clevis_luks_read_slot "${DEV}" "${SLOT}")" \
+        | jose fmt -j- -Og clevis -Og sss -Og jwe -Af- \
+        | sed -n "${index}p" | tr -d '"'
+}
+
+child_kid() {
+    clevis_luks_decode_jwe "$(child_jwe "${1}")" \
+        | jose fmt -j- -Og kid -u-
+}
+
+child_kem_kid() {
+    clevis_luks_decode_jwe "$(child_jwe "${1}")" \
+        | jose fmt -j- -Og kem_kid -u-
+}
+
+report_quietly() {
+    clevis luks report -q -d "${DEV}" -s "${SLOT}"
+}
+
+expect_report_clean() {
+    if ! report_quietly; then
+        error "${TEST}: Report should have succeeded; no keys were rotated."
+    fi
+}
+
+expect_report_lists_rotation_of() {
+    local expected_kid="${1}"
+    local output
+    if output="$(report_quietly 2>/dev/null)"; then
+        error "${TEST}: Report should have indicated keys were rotated."
+    fi
+    if ! grep -q "${expected_kid}" <<< "${output}"; then
+        error "${TEST}: Report should have listed ${expected_kid}."
+    fi
+}
+
+expect_binding_decrypts() {
+    if ! clevis_luks_unlock_device_by_slot "${DEV}" "${SLOT}" >/dev/null; then
+        error "${TEST}: The binding in ${DEV}:${SLOT} should decrypt."
+    fi
+}
+
+rotate_second_server() {
+    tang_new_keys "${TMP2}" "rotate-keys"
+}
+
+prune_retired_signers() {
+    # Post-grace cleanup of the second server: remove the hidden
+    # signing keys so its live advertisement is no longer signed by
+    # the keys frozen in the offline child. The hidden exchange and
+    # KEM keys are kept, so the binding still decrypts.
+    local f alg
+    for f in "${TMP2}"/db/.*.jwk; do
+        [ -f "${f}" ] || continue
+        alg="$(jose fmt -j "${f}" -Og alg -u- 2>/dev/null)" || alg=
+        if [ "${alg}" = "ES512" ]; then
+            rm -f "${f}"
+        fi
+    done
+    return 0
+}
+
+DEV="${TMP}/luks2-device"
+SLOT=1
+
+new_device "luks2" "${DEV}"
+bind_sss_policy
+
+# A healthy policy reports no rotation.
+expect_report_clean
+
+live_kid="$(child_kid 1)"
+offline_kid="$(child_kid 2)"
+offline_kem_kid="$(child_kem_kid 2)"
+
+# Rotating the offline child's server is reported.
+rotate_second_server
+expect_report_lists_rotation_of "${offline_kid}"
+expect_report_lists_rotation_of "${offline_kem_kid}"
+
+# report -r must refresh the offline child's frozen copies instead of
+# replaying them: the rebinding succeeds and the child's key IDs
+# actually change, while the live child is untouched.
+if ! clevis luks report -q -r -d "${DEV}" -s "${SLOT}" \
+        2>"${TMP}/refresh.stderr"; then
+    error "${TEST}: Report with regen should have refreshed the policy:" \
+          "$(cat "${TMP}/refresh.stderr")"
+fi
+grep -q "Refreshing the advertisements pinned in the binding" \
+    "${TMP}/refresh.stderr" \
+    || error "${TEST}: Expected the refresh notice, got:" \
+             "$(cat "${TMP}/refresh.stderr")"
+
+if [ "$(child_kid 2)" = "${offline_kid}" ]; then
+    error "${TEST}: The offline child's ECMR key ID must change."
+fi
+if [ "$(child_kem_kid 2)" = "${offline_kem_kid}" ]; then
+    error "${TEST}: The offline child's KEM key ID must change."
+fi
+if [ "$(child_kid 1)" != "${live_kid}" ]; then
+    error "${TEST}: The live child's key ID must be unchanged."
+fi
+
+# The refreshed policy is healthy and decrypts.
+expect_report_clean
+expect_binding_decrypts
+
+refreshed_kid="$(child_kid 2)"
+refreshed_kem_kid="$(child_kem_kid 2)"
+
+# Past the rotation grace the refresh must be refused: the second
+# server's advertisement is no longer signed by the keys frozen in the
+# offline child.
+rotate_second_server
+prune_retired_signers
+expect_report_lists_rotation_of "$(child_kid 2)"
+expect_report_lists_rotation_of "$(child_kem_kid 2)"
+
+if clevis luks report -q -r -d "${DEV}" -s "${SLOT}" \
+        2>"${TMP}/blocked.stderr"; then
+    error "${TEST}: Report with regen must fail past the rotation grace."
+fi
+grep -q "not signed by the keys pinned in the binding" \
+    "${TMP}/blocked.stderr" \
+    || error "${TEST}: Expected the refresh refusal diagnostic, got:" \
+             "$(cat "${TMP}/blocked.stderr")"
+
+# The refused refresh must leave the binding intact.
+if [ "$(child_kid 2)" != "${refreshed_kid}" ]; then
+    error "${TEST}: The ECMR key ID must be unchanged by the refused refresh."
+fi
+if [ "$(child_kem_kid 2)" != "${refreshed_kem_kid}" ]; then
+    error "${TEST}: The KEM key ID must be unchanged by the refused refresh."
+fi
+expect_binding_decrypts

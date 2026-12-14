@@ -42,7 +42,7 @@ struct SlistDeleter {
 
 using SlistPtr = std::unique_ptr<curl_slist, SlistDeleter>;
 
-constexpr size_t MAX_RESPONSE_SIZE = 1 << 20;
+constexpr size_t MAX_RESPONSE_SIZE = MAX_ADVERTISEMENT_SIZE;
 
 size_t writeCallback(void* contents, size_t size, size_t nmemb, void* userp)
 {

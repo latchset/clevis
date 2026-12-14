@@ -314,7 +314,7 @@ std::string readStdin()
 
 std::string readBoundedFile(const std::string& path)
 {
-    constexpr size_t maxSize = 1 << 20;
+    constexpr size_t maxSize = MAX_ADVERTISEMENT_SIZE;
     std::ifstream f(path);
     if (!f)
         throw PinError("File '" + path + "' not found!");

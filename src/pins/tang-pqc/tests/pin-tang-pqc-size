@@ -55,6 +55,7 @@ cfg="$(printf '{"url":"%s","alg":"ML-KEM-768"}' "${url}")"
 
 roundtrip() {
     local size="${1}"
+    local cfg="${2:-${cfg}}"
     head -c "${size}" /dev/urandom > "${TMP}/pt"
     if ! clevis encrypt tang-pqc "${cfg}" -y < "${TMP}/pt" \
             > "${TMP}/jwe"; then
@@ -67,6 +68,35 @@ roundtrip() {
         || error "${TEST}: The ${size}-byte round trip is not lossless."
 }
 
+# build_padded_adv_kem() signs an offline KEM advertisement padded with
+# unused synthetic ML-KEM-1024 keys, mirroring a large Tang-generated
+# listing: nothing inspects unused advertisement keys beyond the
+# private-material check, and the binding still selects its own
+# ML-KEM-768 key.
+build_padded_adv_kem() {
+    local count="${1}"
+    local pub_bytes="${2}"
+    local out="${3}"
+    local keys="${out}.keys"
+
+    tang_pqc_get_adv_kem "${port}" "${out}.real" "ML-KEM-768"
+    jose fmt --json="$(cat "${out}.real")" -Og payload -SyOg keys -Af- \
+        > "${keys}"
+
+    local _i pub
+    for _i in $(seq 1 "${count}"); do
+        pub="$(head -c "${pub_bytes}" /dev/zero | tr '\0' A)"
+        printf '{"kty":"AKP","alg":"ML-KEM-1024","key_ops":["deriveKey"],"pub":"%s"}\n' \
+            "${pub}" >> "${keys}"
+    done
+
+    { printf '{"keys":['
+      paste -sd, "${keys}"
+      printf ']}'
+    } > "${out}.payload"
+    jose jws sig -I "${out}.payload" -k "${TMP}/db/sig.jwk" -o "${out}"
+}
+
 # The size from the field report: 800,000 bytes encrypt fine, but the
 # ~1.07 MiB JWE exceeded the old 1 MiB decrypt limit.
 roundtrip 800000
@@ -74,6 +104,27 @@ roundtrip 800000
 # The exact encrypt limit: 1 MiB of plaintext is the largest input the
 # encrypt side accepts, and its ~1.4 MiB JWE must round-trip too.
 roundtrip 1048576
+
+# A large stored advertisement must not break the round trip through
+# the decrypt front end: it used to pass the protected header as a
+# command line argument, and a single argument is capped at 128 KiB by
+# the kernel -- a header past that size failed with "Argument list
+# too long". This advertisement (61 ML-KEM-1024 keys, matching the
+# field report) produces a ~167 KiB header segment.
+build_padded_adv_kem 61 2000 "${TMP}/adv-kem-61.jws"
+tang_get_adv "${port}" "${TMP}/adv.jws"
+cfg_offline_61="$(printf '{"url":"%s","adv":"%s","adv_kem":"%s","alg":"ML-KEM-768"}' \
+                 "${url}" "${TMP}/adv.jws" "${TMP}/adv-kem-61.jws")"
+roundtrip 100 "${cfg_offline_61}"
+
+# A large stored advertisement on top of the 1 MiB plaintext limit
+# produces a JWE past the old 2 MiB decrypt limit: the limit must
+# cover the advertisements the pin itself can store, not just the
+# plaintext expansion. This one lands at ~2.3 MiB.
+build_padded_adv_kem 88 8000 "${TMP}/adv-kem-88.jws"
+cfg_offline_88="$(printf '{"url":"%s","adv":"%s","adv_kem":"%s","alg":"ML-KEM-768"}' \
+                 "${url}" "${TMP}/adv.jws" "${TMP}/adv-kem-88.jws")"
+roundtrip 1048576 "${cfg_offline_88}"
 
 # One byte over the limit must be rejected at encryption time.
 head -c 1048577 /dev/urandom > "${TMP}/pt"
@@ -83,6 +134,6 @@ if clevis encrypt tang-pqc "${cfg}" -y < "${TMP}/pt" \
 fi
 grep -q "Input exceeds maximum size" "${TMP}/oversize.stderr" \
     || error "${TEST}: Expected the size diagnostic, got:" \
-             "$(cat "${TMP}/oversize.stderr")"
+             "$(cat "${TMP}/oversize.stderr}")"
 
 echo "Successfully tested the payload size limits" >&2

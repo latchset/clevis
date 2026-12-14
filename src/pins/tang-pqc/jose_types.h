@@ -83,14 +83,20 @@ class PinError : public std::runtime_error {
 // Input size limits.
 //
 // The encrypt side caps the plaintext at MAX_PLAINTEXT_SIZE bytes. The
-// JWE it produces is strictly larger than the plaintext: the ciphertext
-// is base64url encoded (a 4/3 expansion) and the protected header adds
-// a few KiB of advertisements and KEM data. The decrypt side therefore
-// accepts more than the plaintext limit, so that everything the encrypt
-// side accepts can round-trip: 2x covers the expansion plus the header
-// with ample headroom.
+// JWE it produces is strictly larger than the plaintext it wraps: the
+// ciphertext is base64url encoded (a 4/3 expansion) and the protected
+// header adds the fixed per-binding fields plus, for an
+// offline-provisioned binding, up to two stored advertisements --
+// each already bounded by MAX_ADVERTISEMENT_SIZE, whether fetched from
+// the server or read from a caller-provided file. The decrypt side
+// therefore accepts everything the encrypt side can produce, with
+// slack for the fixed fields, so the pin's own output always
+// round-trips.
 constexpr size_t MAX_PLAINTEXT_SIZE = 1 << 20;
-constexpr size_t MAX_JWE_SIZE = 2 * MAX_PLAINTEXT_SIZE;
+constexpr size_t MAX_ADVERTISEMENT_SIZE = 1 << 20;
+constexpr size_t MAX_JWE_SIZE =
+    (MAX_PLAINTEXT_SIZE + 2 * MAX_ADVERTISEMENT_SIZE) * 4 / 3
+    + (64 << 10);
 
 // Strict JSON parsing for data sourced from the network: parse the
 // exact length, so an embedded NUL fails instead of truncating the

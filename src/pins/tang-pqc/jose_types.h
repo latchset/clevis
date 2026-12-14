@@ -80,6 +80,18 @@ class PinError : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// Input size limits.
+//
+// The encrypt side caps the plaintext at MAX_PLAINTEXT_SIZE bytes. The
+// JWE it produces is strictly larger than the plaintext: the ciphertext
+// is base64url encoded (a 4/3 expansion) and the protected header adds
+// a few KiB of advertisements and KEM data. The decrypt side therefore
+// accepts more than the plaintext limit, so that everything the encrypt
+// side accepts can round-trip: 2x covers the expansion plus the header
+// with ample headroom.
+constexpr size_t MAX_PLAINTEXT_SIZE = 1 << 20;
+constexpr size_t MAX_JWE_SIZE = 2 * MAX_PLAINTEXT_SIZE;
+
 // Strict JSON parsing for data sourced from the network: parse the
 // exact length, so an embedded NUL fails instead of truncating the
 // input, and reject duplicate object members, which json_loads

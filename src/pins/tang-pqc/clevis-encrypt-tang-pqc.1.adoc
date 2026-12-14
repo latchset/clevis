@@ -63,8 +63,13 @@ The Tang PQC pin supports entirely offline encryption if you pre-share both
 the classical and KEM server advertisements.  Fetch them while you have network
 access:
 
-    $ curl -f $URL/adv     > adv.jws
-    $ curl -f $URL/adv-kem > adv-kem.jws
+    $ curl -f "$URL/adv" > adv.jws
+    $ curl -f "$URL/adv-kem?alg=ML-KEM-768" > adv-kem.jws
+
+The *alg* query parameter on */adv-kem* is mandatory: the server rejects the
+request without it.  Do not assume an algorithm -- always provide it
+explicitly, and make it the same *alg* configuration property the encryption
+will use (*ML-KEM-768* in the example above).
 
 Then provide both at encryption time:
 

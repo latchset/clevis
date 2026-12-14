@@ -27,3 +27,4 @@ test('pin-tang-pqc-mtls', find_program('pin-tang-pqc-mtls'), env: tang_pqc_test_
 test('pin-tang-pqc-rec-kem', find_program('pin-tang-pqc-rec-kem'), env: tang_pqc_test_env)
 test('pin-tang-pqc-rotation', find_program('pin-tang-pqc-rotation'), env: tang_pqc_test_env)
 test('pin-tang-pqc-substitution', find_program('pin-tang-pqc-substitution'), env: tang_pqc_test_env)
+test('pin-tang-pqc-size', find_program('pin-tang-pqc-size'), env: tang_pqc_test_env)

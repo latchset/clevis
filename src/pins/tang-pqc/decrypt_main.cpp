@@ -425,7 +425,7 @@ CleansedString secureTransportRecover(
 
 std::string readCompactJwe()
 {
-    constexpr size_t maxSize = 1 << 20;
+    constexpr size_t maxSize = MAX_JWE_SIZE;
     std::string result;
     std::array<char, 4096> buf{};
     while (std::cin.read(buf.data(), buf.size())

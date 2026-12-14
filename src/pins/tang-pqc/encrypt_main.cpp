@@ -293,7 +293,7 @@ void verifyTrust(
 
 std::string readStdin()
 {
-    constexpr size_t maxSize = 1 << 20;
+    constexpr size_t maxSize = MAX_PLAINTEXT_SIZE;
     std::string result;
     std::array<char, 4096> buf{};
     while (std::cin.read(buf.data(), buf.size())

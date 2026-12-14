@@ -270,9 +270,14 @@ JsonPtr TangClient::fetchAdvertisement(const std::string& thp)
 
 JsonPtr TangClient::fetchKemAdvertisement(const std::string& alg)
 {
-    std::string path = "/adv-kem";
-    if (!alg.empty())
-        path += "?alg=" + alg;
+    // The alg parameter is mandatory: the server rejects a parameterless
+    // /adv-kem request, and the client must always provide the KEM
+    // algorithm explicitly -- never fall back to a server-side default.
+    if (alg.empty())
+        throw PinError(
+            "The KEM algorithm must be provided explicitly");
+
+    std::string path = "/adv-kem?alg=" + alg;
     auto body = httpGet(path);
     return jsonParseStrict(body);
 }

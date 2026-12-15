@@ -114,6 +114,7 @@ if luksmeta_data.get('OLD_CRYPTSETUP') == '0'
   test('report-tang-pqc-mtls-luks2', find_program('report-tang-pqc-mtls-luks2'), env: env, timeout: 210)
   test('report-tang-pqc-offline-luks2', find_program('report-tang-pqc-offline-luks2'), env: env, timeout: 210)
   test('report-tang-pqc-sss-luks2', find_program('report-tang-pqc-sss-luks2'), env: env, timeout: 300)
+  test('report-tang-pqc-sss-all-offline-luks2', find_program('report-tang-pqc-sss-all-offline-luks2'), env: env, timeout: 300)
   test('report-tang-pqc-stale-kem-luks2', find_program('report-tang-pqc-stale-kem-luks2'), env: env, timeout: 300)
   test('report-sss-luks2', find_program('report-sss-luks2'), env: env, timeout: 120)
   test('edit-tang-luks2', find_program('edit-tang-luks2'), env: env, timeout: 210)

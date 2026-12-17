@@ -1,5 +1,5 @@
 project('clevis', 'c', license: 'GPL3+',
-  version: '25',
+  version: '26',
   default_options: ['c_std=c99']
 )
 

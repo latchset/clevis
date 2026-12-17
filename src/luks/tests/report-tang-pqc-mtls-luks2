@@ -1,0 +1,185 @@
+#!/bin/bash -x
+# vim: set ts=8 shiftwidth=4 softtabstop=4 expandtab smarttab colorcolumn=80:
+#
+# Copyright (c) 2026 Red Hat, Inc.
+# Author: Sergio Arroutbi <sarroutb@redhat.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+# Verifies `clevis luks report` on a LUKS2 device bound with the hybrid
+# (ECMR + ML-KEM) tang-pqc pin over mutual TLS: report must fetch the
+# advertisements presenting the client certificate (a bare fetch fails
+# against an mTLS-only server), rotating the server keys must be
+# reported, and -- since the binding pins the signer's thumbprint --
+# report -r must refuse to regenerate against the unexpected signer and
+# leave the binding intact. Re-pinning the rotated signer with clevis
+# luks edit, and regenerating through the report afterwards, both
+# preserve the (m)TLS configuration.
+#
+
+TEST="${0}"
+. luks-common-test-functions
+. clevis-luks-common-functions
+
+# The tang-pqc test harness only exists when the pin was built; skip
+# cleanly instead of running with missing helper functions.
+if ! . tang-pqc-common-test-functions 2>/dev/null; then
+    skip_test "tang-pqc pin is not built; test skipped"
+fi
+
+function on_exit() {
+    [ -d "${TMP}" ] || return 0
+    tang_stop "${TMP}"
+    rm -rf "${TMP}"
+}
+
+trap 'on_exit' EXIT
+
+TMP="$(mktemp -d)"
+
+tang_pqc_sanity_check
+tang_mtls_sanity_check
+
+tang_generate_certs "${TMP}"
+tang_run_mtls "${TMP}" sig exc
+port=$(tang_get_port "${TMP}")
+
+tang_pqc_check_version "${port}" "${TMP}/ca.crt" "${TMP}/client.crt" \
+    "${TMP}/client.key" \
+    || skip_test "Tang server does not support hybrid PQC"
+
+url="https://localhost:${port}"
+cacert="${TMP}/ca.crt"
+cert="${TMP}/client.crt"
+key="${TMP}/client.key"
+signing_key_thumbprint="$(jose jwk thp -i "${TMP}/db/sig.jwk")"
+
+bind_hybrid_mtls_pin() {
+    local cfg
+    cfg=$(printf '{"url":"%s","thp":"%s","cacert":"%s","cert":"%s","key":"%s"}' \
+          "${url}" "${signing_key_thumbprint}" "${cacert}" "${cert}" "${key}")
+    if ! clevis luks bind -f -d "${DEV}" tang-pqc "${cfg}" \
+            <<< "${DEFAULT_PASS}"; then
+        error "${TEST}: Bind with tang-pqc over mTLS should have succeeded."
+    fi
+}
+
+kid_of_binding() {
+    clevis_luks_decode_jwe "$(clevis_luks_read_slot "${DEV}" "${SLOT}")" \
+        | jose fmt -j- -Og kid -u-
+}
+
+kem_kid_of_binding() {
+    clevis_luks_decode_jwe "$(clevis_luks_read_slot "${DEV}" "${SLOT}")" \
+        | jose fmt -j- -Og kem_kid -u-
+}
+
+report_quietly() {
+    clevis luks report -q -d "${DEV}" -s "${SLOT}"
+}
+
+expect_report_clean() {
+    if ! report_quietly; then
+        error "${TEST}: Report should have succeeded; no keys were rotated."
+    fi
+}
+
+expect_report_lists_rotation_of() {
+    local expected_kid="${1}"
+    local output
+    if output="$(report_quietly 2>/dev/null)"; then
+        error "${TEST}: Report should have indicated keys were rotated."
+    fi
+    if ! grep -q "${expected_kid}" <<< "${output}"; then
+        error "${TEST}: Report should have listed ${expected_kid}."
+    fi
+}
+
+regenerate_binding_through_report() {
+    if ! clevis luks report -q -r -d "${DEV}" -s "${SLOT}"; then
+        error "${TEST}: Report with regen should have succeeded."
+    fi
+}
+
+expect_report_regen_refused() {
+    # report -r runs clevis luks regen, and regen must refuse to rebind
+    # to an advertisement the pinned signer did not sign.
+    if clevis luks report -q -r -d "${DEV}" -s "${SLOT}" \
+            2>"${TMP}/report-regen.stderr"; then
+        error "${TEST}: Report with regen should have failed: the pinned signer did not sign the advertisement."
+    fi
+    grep -q "did not sign the advertisement" "${TMP}/report-regen.stderr" \
+        || error "${TEST}: Expected the trust diagnostic, got:" \
+                 "$(cat "${TMP}/report-regen.stderr")"
+}
+
+current_signing_key_thumbprint() {
+    # The thumbprint of the signer currently advertised by the server;
+    # the fetch must present the client certificate against the
+    # mTLS-only server.
+    curl -sfg --cacert "${cacert}" --cert "${cert}" --key "${key}" \
+        "${url}/adv" \
+        | jose fmt --json=- -Og payload -SyOo- \
+        | jose jwk use --input=- --required --use=verify --output=- \
+        | jose jwk thp --input=- | head -n1
+}
+
+repin_binding() {
+    # Re-establish trust in the rotated signer by pinning its
+    # thumbprint through clevis luks edit, the operator workflow after
+    # a signing-key rotation. The (m)TLS options must be part of the
+    # updated configuration so that the re-pinned binding keeps
+    # speaking mutual TLS.
+    local cfg
+    cfg="$(printf '{"url":"%s","thp":"%s","cacert":"%s","cert":"%s","key":"%s"}' \
+           "${url}" "$(current_signing_key_thumbprint)" \
+           "${cacert}" "${cert}" "${key}")"
+    if ! clevis luks edit -d "${DEV}" -s "${SLOT}" -c "${cfg}"; then
+        error "${TEST}: Re-pinning the rotated signer should have succeeded."
+    fi
+}
+
+DEV="${TMP}/luks2-device"
+SLOT=1
+
+new_device "luks2" "${DEV}"
+bind_hybrid_mtls_pin
+
+# A healthy binding reports no rotation; this requires fetching /adv
+# and /adv-kem with the client certificate.
+expect_report_clean
+
+# Rotating every server key reports both the ECMR key and the KEM key.
+kid="$(kid_of_binding)"
+kem_kid="$(kem_kid_of_binding)"
+tang_new_keys "${TMP}" "rotate-keys"
+expect_report_lists_rotation_of "${kid}"
+expect_report_lists_rotation_of "${kem_kid}"
+
+# Regenerating through the report must be refused: the advertisement
+# served under the pinned thumbprint advertises -- and is signed by --
+# the new signer only. The binding must be left intact, so the report
+# keeps listing the same rotated keys.
+expect_report_regen_refused
+expect_report_lists_rotation_of "${kid}"
+
+# Re-pinning the rotated signer restores a healthy binding; this also
+# exercises edit preserving the (m)TLS configuration.
+repin_binding
+expect_report_clean
+
+# Regenerating through the report keeps the binding healthy; this also
+# exercises regen preserving the (m)TLS configuration.
+regenerate_binding_through_report
+expect_report_clean

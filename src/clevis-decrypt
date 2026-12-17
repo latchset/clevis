@@ -36,7 +36,13 @@ fi
 if ! [ -t 0 ]; then
     read -r -d . hdr
 
-    if ! pin="$(jose fmt -q "$hdr" -SyOg clevis -Og pin -Su-)"; then
+    # The header can be large -- an offline binding stores its own
+    # advertisement copies -- so it must never travel through a
+    # command line argument: a single argument is capped at 128 KiB
+    # by the kernel, and a large header would fail with "Argument
+    # list too long". Keep it on stdin instead.
+    if ! pin="$(printf '%s' "${hdr}" | jose b64 dec -i- \
+                | jose fmt -j- -Og clevis -Og pin -Su-)"; then
         echo "JWE is missing the required 'clevis.pin' header property!" >&2
         exit 1
     fi

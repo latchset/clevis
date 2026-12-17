@@ -1,0 +1,243 @@
+#!/bin/bash -xe
+# vim: set tabstop=8 shiftwidth=4 softtabstop=4 expandtab smarttab colorcolumn=80:
+#
+# Copyright (c) 2026 Red Hat, Inc.
+# Author: Sergio Arroutbi <sarroutb@redhat.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+
+. tang-pqc-common-test-functions
+
+TEST="${0}"
+
+on_exit() {
+    exit_status=$?
+    tang_stop "${TMP}"
+    [ -d "$TMP" ] && rm -rf "$TMP"
+    exit "${exit_status}"
+}
+
+trap 'on_exit' EXIT
+
+TMP="$(mktemp -d)"
+
+tang_pqc_sanity_check
+
+tang_run "${TMP}" sig exc
+port=$(tang_get_port "${TMP}")
+
+tang_pqc_check_version "${port}" \
+    || skip_test "Tang server does not support hybrid PQC"
+
+url="http://localhost:${port}"
+
+# Missing url property must fail.
+! echo -n "fail" | clevis encrypt tang-pqc '{}'
+
+# Unreachable server must fail.
+cfg='{"url":"http://localhost:1"}'
+! echo -n "fail" | clevis encrypt tang-pqc "$cfg" -y
+
+# Wrong thumbprint must fail.
+cfg="$(printf '{"url":"%s","thp":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}' \
+       "$url")"
+! echo -n "fail" | clevis encrypt tang-pqc "$cfg"
+
+# Wrong thumbprint must fail with -y as well: auto-trust only skips the
+# interactive prompt, it never bypasses a pinned thumbprint.
+! echo -n "fail" | clevis encrypt tang-pqc "$cfg" -y
+
+# Advertisements are public by definition: private key material would
+# be copied verbatim into the JWE header, which is stored in cleartext
+# in the LUKS metadata, so the pin must reject it before a binding is
+# written. Fetch public advertisements for the mixed cases.
+adv_pub="${TMP}/adv.jws"
+adv_kem_pub="${TMP}/adv-kem.jws"
+tang_get_adv "${port}" "${adv_pub}"
+tang_pqc_get_adv_kem "${port}" "${adv_kem_pub}"
+
+# The offline path must not depend on the network: with the
+# advertisements pinned, even an unreachable URL binds.
+cfg="$(printf '{"url":"http://127.0.0.1:1","adv":"%s","adv_kem":"%s","alg":"ML-KEM-768"}' \
+       "${adv_pub}" "${adv_kem_pub}")"
+if ! echo -n "offline" | clevis encrypt tang-pqc "${cfg}" > /dev/null; then
+    error "${TEST}: An offline bind must not contact the server."
+fi
+
+# expect_rejected() asserts the full rejection contract: a nonzero
+# exit, the specific diagnostic, and no JWE produced -- a validation
+# failure must not emit partial output that could be mistaken for a
+# binding.
+expect_rejected() {
+    local cfg="${1}" pattern="${2}" label="${3}"
+    if echo -n "fail" | clevis encrypt tang-pqc "${cfg}" \
+            > "${TMP}/rejected.jwe" 2>"${TMP}/rejected.stderr"; then
+        error "${TEST}: ${label} must be rejected."
+    fi
+    [ ! -s "${TMP}/rejected.jwe" ] \
+        || error "${TEST}: ${label} must not produce a JWE."
+    grep -q "${pattern}" "${TMP}/rejected.stderr" \
+        || error "${TEST}: Expected the ${label} diagnostic, got:" \
+                 "$(cat "${TMP}/rejected.stderr")"
+}
+
+# A non-HTTP(S) URL must be rejected at bind time, offline bindings
+# included: no fetch happens when the advertisements are pinned, so a
+# bad URL would only surface later as an unrecoverable slot.
+expect_rejected \
+    "$(printf '{"url":"ftp://localhost:1","adv":"%s","adv_kem":"%s","alg":"ML-KEM-768"}' \
+       "${adv_pub}" "${adv_kem_pub}")" \
+    "must be an http:// or https:// URL" "a non-HTTP(S) URL"
+
+expect_rejected \
+    "$(printf '{"url":"file:///offline-test","adv":"%s","adv_kem":"%s","alg":"ML-KEM-768"}' \
+       "${adv_pub}" "${adv_kem_pub}")" \
+    "must be an http:// or https:// URL" "a file:// URL"
+
+# A schemeless URL must be rejected as well: relying on the client to
+# guess the scheme would store an ambiguous URL in the binding.
+expect_rejected \
+    "$(printf '{"url":"localhost:1234","adv":"%s","adv_kem":"%s","alg":"ML-KEM-768"}' \
+       "${adv_pub}" "${adv_kem_pub}")" \
+    "must be an http:// or https:// URL" "a schemeless URL"
+
+# Members of the wrong JSON type must fail instead of being treated
+# as omitted: {"thp":123} used to bind as if no thumbprint was
+# pinned, and {"alg":768} as if the default algorithm was selected.
+expect_rejected \
+    "$(printf '{"url":"%s","thp":123,"adv":"%s","adv_kem":"%s","alg":"ML-KEM-768"}' \
+       "$url" "${adv_pub}" "${adv_kem_pub}")" \
+    "'thp' property must be a string" "a numeric thp"
+
+expect_rejected \
+    "$(printf '{"url":"%s","alg":768,"adv":"%s","adv_kem":"%s"}' \
+       "$url" "${adv_pub}" "${adv_kem_pub}")" \
+    "'alg' property must be a string" "a numeric alg"
+
+expect_rejected \
+    '{"url":123}' \
+    "'url' property must be a string" "a numeric url"
+
+expect_rejected \
+    "$(printf '{"url":"%s","adv":123,"adv_kem":"%s","alg":"ML-KEM-768"}' \
+       "$url" "${adv_kem_pub}")" \
+    "'adv' property must be a string or an object" "a numeric adv"
+
+priv_sig="${TMP}/priv-sig.jwk"
+priv_exc="${TMP}/priv-exc.jwk"
+jose jwk gen -i '{"alg":"ES512"}' -o "${priv_sig}"
+jose jwk gen -i '{"alg":"ECMR"}' -o "${priv_exc}"
+# key_ops is dropped on purpose: the private keys must be usable as
+# verify/deriveKey keys, so that with the check reverted the binding
+# keeps succeeding -- and leaking -- instead of failing for an
+# unrelated reason.
+jose fmt -j "${priv_sig}" -Od key_ops -o "${priv_sig}"
+jose fmt -j "${priv_exc}" -Od key_ops -o "${priv_exc}"
+printf '{"keys":[%s,%s]}' "$(cat "${priv_sig}")" "$(cat "${priv_exc}")" \
+    > "${TMP}/priv-adv.json"
+
+# A bare advertisement carrying private keys must be rejected.
+cfg="$(printf '{"url":"%s","adv":"%s","adv_kem":"%s"}' \
+       "${url}" "${TMP}/priv-adv.json" "${adv_kem_pub}")"
+if echo -n "fail" | clevis encrypt tang-pqc "${cfg}" \
+        2>"${TMP}/stderr-priv"; then
+    error "${TEST}: An advertisement with private key material must be rejected."
+fi
+grep -q "private key material ('d')" "${TMP}/stderr-priv" \
+    || error "${TEST}: Expected the private key diagnostic, got:" \
+             "$(cat "${TMP}/stderr-priv")"
+
+# A KEM advertisement carrying a private ML-KEM key must be rejected.
+jose jwk gen -i '{"alg":"ML-KEM-768"}' -o "${TMP}/priv-kem.jwk"
+printf '{"keys":[%s]}' "$(cat "${TMP}/priv-kem.jwk")" \
+    > "${TMP}/priv-adv-kem.json"
+cfg="$(printf '{"url":"%s","adv":"%s","adv_kem":"%s"}' \
+       "${url}" "${adv_pub}" "${TMP}/priv-adv-kem.json")"
+if echo -n "fail" | clevis encrypt tang-pqc "${cfg}" \
+        2>"${TMP}/stderr-priv-kem"; then
+    error "${TEST}: A KEM advertisement with private key material must be rejected."
+fi
+grep -q "private key material ('priv')" "${TMP}/stderr-priv-kem" \
+    || error "${TEST}: Expected the private key diagnostic, got:" \
+             "$(cat "${TMP}/stderr-priv-kem")"
+
+# The rejection applies to signed advertisements too: the payload is
+# what gets stored in the JWE header.
+jose jws sig -I "${TMP}/priv-adv.json" -k "${priv_sig}" \
+    -o "${TMP}/priv-adv.jws"
+cfg="$(printf '{"url":"%s","adv":"%s","adv_kem":"%s"}' \
+       "${url}" "${TMP}/priv-adv.jws" "${adv_kem_pub}")"
+if echo -n "fail" | clevis encrypt tang-pqc "${cfg}" \
+        2>"${TMP}/stderr-priv-jws"; then
+    error "${TEST}: A signed advertisement with private key material must be rejected."
+fi
+grep -q "private key material ('d')" "${TMP}/stderr-priv-jws" \
+    || error "${TEST}: Expected the private key diagnostic, got:" \
+             "$(cat "${TMP}/stderr-priv-jws")"
+
+# Tampered JWE must fail to decrypt.
+thp="$(jose jwk thp -i "$TMP/db/sig.jwk")"
+cfg="$(printf '{"url":"%s","thp":"%s"}' "$url" "$thp")"
+enc="$(echo -n "tamper test" | clevis encrypt tang-pqc "$cfg")"
+
+# Flip a character in the authentication tag (last dot-separated field).
+tag="${enc##*.}"
+first="${tag:0:1}"
+if [ "$first" = "A" ]; then flip="B"; else flip="A"; fi
+tampered="${enc%.*}.${flip}${tag:1}"
+! echo -n "$tampered" | clevis decrypt
+
+# A stdout write failure must fail the encryption instead of exiting
+# 0 with a silently truncated JWE: a LUKS binding could end up
+# holding partial data. RLIMIT_FSIZE makes the write fail with
+# EFBIG, and SIGXFSZ is ignored so the stream reports the failure
+# instead of the process being killed. Unlike a /dev/full
+# redirection, this cannot silently pass when the setup fails.
+if out="$(trap '' XFSZ; ulimit -f 0; \
+            echo -n "disk full" \
+            | clevis encrypt tang-pqc "$cfg" \
+                2>&1 > "${TMP}/efbig-enc.out")"; then
+    error "${TEST}: Encryption should have failed on the write error."
+fi
+grep -q "Error writing the JWE to standard output" <<< "${out}" \
+    || error "${TEST}: Expected the write error, got [${out}]."
+
+# A stdout write failure must fail the decryption instead of exiting
+# 0 with a silently truncated key, which would surface later as a
+# wrong-key failure at boot.
+if out="$(trap '' XFSZ; ulimit -f 0; \
+            echo -n "$enc" \
+            | clevis decrypt 2>&1 > "${TMP}/efbig-dec.out")"; then
+    error "${TEST}: Decryption should have failed on the write error."
+fi
+grep -q "Error writing plaintext to standard output" <<< "${out}" \
+    || error "${TEST}: Expected the write error, got [${out}]."
+
+# A read error on standard input must fail the encryption with the
+# read-error diagnostic: reading a directory fd fails with EISDIR,
+# and a stdio-synced cin reports it as EOF. Asserting the message
+# discriminates the read error from the empty-plaintext rejection
+# (a reverted ferror() fix keeps the exit status alone green) and
+# from a failed redirect, which the shell reports instead.
+if clevis encrypt tang-pqc "$cfg" < "${TMP}" 2>"${TMP}/stderr-dir"; then
+    error "${TEST}: Reading a directory as standard input must fail."
+fi
+grep -q "Error reading standard input" "${TMP}/stderr-dir" \
+    || error "${TEST}: Expected the read-error diagnostic, got:" \
+             "$(cat "${TMP}/stderr-dir")"
+
+# An empty plaintext is almost certainly a stdin plumbing error, and
+# must be rejected instead of encrypting nothing.
+! echo -n "" | clevis encrypt tang-pqc "$cfg"

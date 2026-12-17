@@ -76,6 +76,11 @@ This command uses the following configuration properties:
 * *adv* (object) :
   A trusted advertisement (raw JSON)
 
+Only public keys are accepted: the advertisement is stored in the JWE header
+(*clevis.tang.adv*), which is kept in cleartext in the LUKS metadata, so an
+advertisement carrying private key material is rejected before a binding is
+written.
+
 * *cacert* (string) :
   Path to a CA bundle used to verify the Tang server's TLS certificate
   (passed to curl as --cacert). Only needed when the server certificate is
@@ -151,4 +156,5 @@ server and automatically migrate to the new format when the server supports
 
 == SEE ALSO
 
+link:clevis-encrypt-tang-pqc.1.adoc[*clevis-encrypt-tang-pqc*(1)],
 link:clevis-decrypt.1.adoc[*clevis-decrypt*(1)]

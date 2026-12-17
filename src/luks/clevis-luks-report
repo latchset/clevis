@@ -106,6 +106,399 @@ report_tang() {
     fi
 }
 
+report_tang_pqc() {
+    local content="${1}"
+    local header="${2}"
+    [ -z "${content}" ] && return 1
+
+    local url
+    if ! url="$(jose fmt --json="${content}" --get url --unquote=-)" \
+                || [ -z "${url}" ]; then
+        echo "Invalid tang-pqc metadata; URL not found" >&2
+        return 1
+    fi
+
+    local alg
+    if ! alg="$(jose fmt --json="${content}" --get alg --unquote=-)" \
+              || [ -z "${alg}" ]; then
+        echo "Invalid tang-pqc metadata; KEM algorithm not found" >&2
+        return 1
+    fi
+
+    # The (m)TLS options are part of the binding: the advertisement
+    # fetches must present the client certificate against servers that
+    # require mutual TLS.
+    local cacert cert key
+    cacert="$(jose fmt --json="${content}" --get cacert --unquote=- 2>/dev/null)" || cacert=
+    cert="$(jose fmt --json="${content}" --get cert --unquote=- 2>/dev/null)" || cert=
+    key="$(jose fmt --json="${content}" --get key --unquote=- 2>/dev/null)" || key=
+
+    local -a curl_opts=()
+    [ -n "${cacert}" ] && curl_opts+=(--cacert "${cacert}")
+    [ -n "${cert}" ] && curl_opts+=(--cert "${cert}")
+    [ -n "${key}" ] && curl_opts+=(--key "${key}")
+
+    # Fetch and validate the current advertisement; it provides both the
+    # ECMR exchange keys and the signing keys used to validate the KEM
+    # advertisement.
+    local jws
+    if ! jws="$(curl -sfg ${curl_opts[@]+"${curl_opts[@]}"} "${url}/adv")"; then
+        echo "Unable to fetch advertisement (${url}/adv)" >&2
+        return 1
+    fi
+
+    local adv_keys
+    if ! adv_keys="$(jose fmt --json="${jws}" --object --get payload \
+                     --string --b64load --object --get keys \
+                     --array --unwind --output=-)"; then
+        echo "Advertisement is malformed" >&2
+        return 1
+    fi
+
+    local ver_keys
+    if ! ver_keys="$(printf '%s' "${adv_keys}" | jose jwk use --input=- \
+                                                --required \
+                                                --use=verify \
+                                                --output=-)" \
+        || ! printf '%s' "${ver_keys}" | jose jws ver --input="${jws}" \
+                                             --key=- --all; then
+        echo "Unable to validate advertisement" >&2
+        return 1
+    fi
+
+    local keys=""
+
+    # Check EC key rotation: the binding's kid must still be advertised.
+    local kid
+    if [ -n "${header}" ]; then
+        kid="$(jose fmt --json="${header}" --get kid --unquote=-)" 2>/dev/null
+    fi
+    if [ -n "${kid}" ]; then
+        if ! printf '%s' "${adv_keys}" | jose jwk thp --input=- \
+                                              --find "${kid}" \
+                                              >/dev/null 2>&1; then
+            keys="$(printf '%s %s' "${keys}" "${kid}")"
+        fi
+    fi
+
+    # Check KEM key rotation via /adv-kem. The server requires the
+    # explicit alg parameter, and the KEM advertisement is validated
+    # with the signing keys from the regular advertisement.
+    local kem_kid
+    if [ -n "${header}" ]; then
+        kem_kid="$(jose fmt --json="${header}" --get kem_kid \
+                   --unquote=-)" 2>/dev/null
+    fi
+    if [ -n "${kem_kid}" ]; then
+        local kem_jws
+        if ! kem_jws="$(curl -sfg ${curl_opts[@]+"${curl_opts[@]}"} "${url}/adv-kem?alg=${alg}")"; then
+            echo "Unable to fetch KEM advertisement (${url}/adv-kem?alg=${alg})" >&2
+            return 1
+        fi
+
+        local kem_keys
+        if ! kem_keys="$(jose fmt --json="${kem_jws}" --object \
+                         --get payload --string --b64load --object \
+                         --get keys --array --unwind --output=-)"; then
+            echo "KEM advertisement is malformed" >&2
+            return 1
+        fi
+
+        if ! printf '%s' "${ver_keys}" | jose jws ver \
+                                        --input="${kem_jws}" \
+                                        --key=- --all; then
+            echo "Unable to validate KEM advertisement" >&2
+            return 1
+        fi
+
+        if ! printf '%s' "${kem_keys}" | jose jwk thp --input=- \
+                                               --find "${kem_kid}" \
+                                               >/dev/null 2>&1; then
+            keys="$(printf '%s %s' "${keys}" "${kem_kid}")"
+        fi
+    fi
+
+    printf '%s' "${keys}"
+}
+
+# report_refresh_offline_adv() builds the configuration that rebinding a
+# tang-pqc binding pinned to offline advertisement copies must use when
+# the server keys rotated: fresh advertisements fetched from the server
+# and verified against the signing keys frozen in the binding. A plain
+# regen would replay the frozen copies and keep the rotated key IDs.
+# For an sss policy the refresh is per child: every tang-pqc child
+# pinning advertisement copies is refreshed on its own, children the
+# refresh does not apply to keep their current configuration, and the
+# rebuilt policy is returned as a whole.
+#
+# On success (0) the refreshed configuration is left in
+# REPORT_REFRESH_CFG. It returns 1 when the refresh does not apply (the
+# binding is neither tang-pqc nor sss, or it does not pin advertisement
+# copies), and 2 when it applies but cannot be trusted, after printing a
+# diagnostic.
+report_refresh_offline_adv() {
+    local data64="${1}"
+    REPORT_REFRESH_CFG=
+
+    local data
+    if ! data="$(clevis_luks_decode_jwe "${data64}")" || [ -z "${data}" ]; then
+        return 1
+    fi
+
+    local pin
+    if ! pin="$(jose fmt --json="${data}" --get clevis --get pin --unquote=-)" \
+            || [ -z "${pin}" ]; then
+        return 1
+    fi
+
+    case "${pin}" in
+    sss)
+        local content t
+        if ! content="$(jose fmt --json="${data}" --get clevis \
+                        --get sss --output=-)" || [ -z "${content}" ]; then
+            return 1
+        fi
+        if ! t="$(jose fmt --json="${content}" --get t --output=-)" \
+                || [ -z "${t}" ]; then
+            return 1
+        fi
+
+        # Refresh every child that pins offline advertisement copies;
+        # children the refresh does not apply to keep their current
+        # configuration. A child whose refresh cannot be trusted blocks
+        # the whole rebinding. When no child was refreshed, the
+        # refresh does not apply to the policy as a whole: return
+        # non-applicable so report -r falls through to a plain regen
+        # -- clevis luks edit would refuse the unchanged configuration
+        # as a no-op.
+        local -A cfg_groups=
+        local pin_order=""
+        local any_refreshed=0
+        local jwe child_pin_cfg child_pin child_cfg child_rc
+        for jwe in $(jose fmt --json="${content}" --get jwe --foreach=- \
+                     | sed -e 's/"//g'); do
+            if ! child_pin_cfg="$(clevis_luks_decode_pin_config "${jwe}")" \
+                    || [ -z "${child_pin_cfg}" ]; then
+                return 1
+            fi
+            child_pin="${child_pin_cfg%% *}"
+            child_cfg="${child_pin_cfg#*\'}"
+            child_cfg="${child_cfg%\'}"
+
+            REPORT_REFRESH_CFG=
+            child_rc=0
+            report_refresh_offline_adv "${jwe}" || child_rc=$?
+            if [ "${child_rc}" = "2" ]; then
+                return 2
+            fi
+            if [ "${child_rc}" = "0" ]; then
+                child_cfg="${REPORT_REFRESH_CFG}"
+                any_refreshed=1
+            fi
+
+            if [ -z "${cfg_groups[${child_pin}]+x}" ]; then
+                pin_order="${pin_order} ${child_pin}"
+                cfg_groups["${child_pin}"]="${child_cfg}"
+            else
+                cfg_groups["${child_pin}"]="${cfg_groups[${child_pin}]},${child_cfg}"
+            fi
+        done
+
+        [ "${any_refreshed}" = "1" ] || return 1
+
+        local p first=1
+        REPORT_REFRESH_CFG="{\"t\":${t},\"pins\":{"
+        for p in ${pin_order}; do
+            [ "${first}" = "1" ] || REPORT_REFRESH_CFG="${REPORT_REFRESH_CFG},"
+            first=0
+            REPORT_REFRESH_CFG="${REPORT_REFRESH_CFG}\"${p}\":[${cfg_groups[${p}]}]"
+        done
+        # The closing braces must not be eaten by the parameter
+        # expansion: ${REPORT_REFRESH_CFG} + "}}"
+        REPORT_REFRESH_CFG="${REPORT_REFRESH_CFG}}}"
+        return 0
+        ;;
+    tang-pqc)
+        ;;
+    *)
+        return 1
+        ;;
+    esac
+
+    local content
+    if ! content="$(jose fmt --json="${data}" --get clevis \
+                    --get tang-pqc --output=-)" || [ -z "${content}" ]; then
+        return 1
+    fi
+
+    # Only offline-provisioned bindings pin advertisement copies.
+    local frozen_adv
+    if ! frozen_adv="$(jose fmt --json="${content}" --get adv --output=-)" \
+            || [ -z "${frozen_adv}" ]; then
+        return 1
+    fi
+    if ! jose fmt --json="${content}" --get adv_kem --output=- >/dev/null; then
+        return 1
+    fi
+
+    local url alg
+    if ! url="$(jose fmt --json="${content}" --get url --unquote=-)" \
+            || [ -z "${url}" ]; then
+        return 1
+    fi
+    if ! alg="$(jose fmt --json="${content}" --get alg --unquote=-)" \
+            || [ -z "${alg}" ]; then
+        return 1
+    fi
+
+    local cacert cert key
+    cacert="$(jose fmt --json="${content}" --get cacert --unquote=- 2>/dev/null)" || cacert=
+    cert="$(jose fmt --json="${content}" --get cert --unquote=- 2>/dev/null)" || cert=
+    key="$(jose fmt --json="${content}" --get key --unquote=- 2>/dev/null)" || key=
+
+    local -a curl_opts=()
+    [ -n "${cacert}" ] && curl_opts+=(--cacert "${cacert}")
+    [ -n "${cert}" ] && curl_opts+=(--cert "${cert}")
+    [ -n "${key}" ] && curl_opts+=(--key "${key}")
+
+    # The signing keys frozen in the binding are the trust anchor: the
+    # fresh advertisement must be signed by one of them. Only the
+    # thumbprint-addressed advertisement carries the frozen signer's
+    # signature, and only while the rotation grace lasts.
+    local frozen_ver
+    if ! frozen_ver="$(printf '%s' "${frozen_adv}" | jose jwk use \
+                       --input=- --required --use=verify --output=- 2>/dev/null)" \
+            || [ -z "${frozen_ver}" ]; then
+        echo "The advertisement pinned in the binding has no signing keys" >&2
+        return 2
+    fi
+
+    local thp jws=
+    for thp in $(printf '%s' "${frozen_ver}" | jose jwk thp --input=-); do
+        if jws="$(curl -sfg ${curl_opts[@]+"${curl_opts[@]}"} \
+                  "${url}/adv/${thp}")"; then
+            break
+        fi
+        jws=
+    done
+    if [ -z "${jws}" ] \
+            || ! printf '%s' "${frozen_ver}" | jose jws ver \
+                    --input="${jws}" --key=- >/dev/null 2>&1; then
+        echo "The server's advertisement is not signed by the keys pinned in the binding" >&2
+        echo "Fetch fresh advertisements and re-provision the binding (clevis luks edit)" >&2
+        return 2
+    fi
+
+    # The fresh payload -- authenticated by the frozen signer -- carries
+    # the new signing keys, which in turn sign the fresh KEM
+    # advertisement; that closes the chain.
+    local fresh_ver
+    if ! fresh_ver="$(jose fmt --json="${jws}" --object --get payload \
+                       --string --b64load --object --output=- | jose jwk use \
+                       --input=- --required --use=verify --output=- 2>/dev/null)" \
+            || [ -z "${fresh_ver}" ]; then
+        echo "The refreshed advertisement is malformed" >&2
+        return 2
+    fi
+
+    local kem_jws
+    if ! kem_jws="$(curl -sfg ${curl_opts[@]+"${curl_opts[@]}"} \
+                    "${url}/adv-kem?alg=${alg}")" \
+            || ! printf '%s' "${fresh_ver}" | jose jws ver \
+                    --input="${kem_jws}" --key=- >/dev/null 2>&1; then
+        echo "The server's KEM advertisement is not signed by the refreshed signing keys" >&2
+        return 2
+    fi
+
+    # Pin the fresh advertisements (verified above) in the refreshed
+    # configuration, so the rebound binding keeps working offline. A
+    # pinned signing thumbprint is carried over to the fresh signer,
+    # keeping the binding pinned.
+    local cfg="{\"url\":\"${url}\",\"alg\":\"${alg}\""
+    local pinned_thp fresh_thp
+    if pinned_thp="$(jose fmt --json="${content}" --get thp --unquote=- 2>/dev/null)" \
+            && [ -n "${pinned_thp}" ] \
+            && fresh_thp="$(printf '%s' "${fresh_ver}" | jose jwk thp \
+                            --input=- 2>/dev/null | head -n1)" \
+            && [ -n "${fresh_thp}" ]; then
+        cfg="${cfg},\"thp\":\"${fresh_thp}\""
+    fi
+    [ -n "${cacert}" ] && cfg="${cfg},\"cacert\":\"${cacert}\""
+    [ -n "${cert}" ] && cfg="${cfg},\"cert\":\"${cert}\""
+    [ -n "${key}" ] && cfg="${cfg},\"key\":\"${key}\""
+    cfg="${cfg},\"adv\":${jws},\"adv_kem\":${kem_jws}}"
+
+    REPORT_REFRESH_CFG="${cfg}"
+    return 0
+}
+
+# collect_binding_kids() prints every kid and kem_kid stored in the
+# binding, across sss children, so the report can verify that a
+# rebinding actually replaced the keys it flagged.
+collect_binding_kids() {
+    local data64="${1}"
+    local data pin
+    if ! data="$(clevis_luks_decode_jwe "${data64}")" || [ -z "${data}" ]; then
+        return 1
+    fi
+    if ! pin="$(jose fmt --json="${data}" --get clevis --get pin --unquote=-)" \
+            || [ -z "${pin}" ]; then
+        return 1
+    fi
+
+    case "${pin}" in
+    tang-pqc)
+        jose fmt --json="${data}" --get kid --unquote=- 2>/dev/null || :
+        jose fmt --json="${data}" --get kem_kid --unquote=- 2>/dev/null || :
+        ;;
+    tang)
+        jose fmt --json="${data}" --get kid --unquote=- 2>/dev/null || :
+        ;;
+    sss)
+        local jwe
+        for jwe in $(jose fmt --json="${data}" --get clevis --get sss \
+                     --get jwe --foreach=- 2>/dev/null | sed -e 's/"//g'); do
+            collect_binding_kids "${jwe}" || :
+        done
+        ;;
+    esac
+    return 0
+}
+
+# verify_report_keys_replaced() fails when the rebinding kept any of the
+# key IDs the report flagged as rotated. A rebind that replays frozen
+# advertisement copies -- an offline child in an sss policy -- or one
+# fed a stale (but validly signed) KEM advertisement must not report
+# success: the binding would still hold retired keys and the next
+# report would flag them again.
+verify_report_keys_replaced() {
+    local rotated="${1}"
+    local new_data64 new_kids stale found retained=""
+    if ! new_data64="$(clevis_luks_read_slot "${DEV}" "${SLT}")" \
+            || [ -z "${new_data64}" ]; then
+        echo "Unable to re-read the binding in ${DEV}:${SLT}" >&2
+        return 1
+    fi
+    if ! new_kids="$(collect_binding_kids "${new_data64}")"; then
+        echo "Unable to decode the rebound binding in ${DEV}:${SLT}" >&2
+        return 1
+    fi
+    local new_kid
+    for stale in ${rotated}; do
+        found=0
+        for new_kid in ${new_kids}; do
+            [ "${stale}" = "${new_kid}" ] && found=1
+        done
+        [ "${found}" = "1" ] && retained="${retained} ${stale}"
+    done
+    if [ -n "${retained}" ]; then
+        echo "The rebinding did not replace the reported rotated keys:${retained}" >&2
+        echo "The server may be serving a stale KEM advertisement (a caching proxy?)" >&2
+        return 1
+    fi
+    return 0
+}
+
 report_sss() {
     local content="${1}"
     [ -z "${content}" ] && return 1
@@ -145,6 +538,9 @@ report_decode() {
     tang)
         report_tang "${content}" "${data}"
         ;;
+    tang-pqc)
+        report_tang_pqc "${content}" "${data}"
+        ;;
     sss)
         report_sss "${content}"
         ;;
@@ -163,7 +559,10 @@ usage_and_exit () {
     echo
     echo "  -q      Quiet mode; do not prompt for using 'clevis luks regen'"
     echo
-    echo "  -r      Regenerate binding with 'clevis luks regen -q -d DEV -s SLOT'"
+    echo "  -r      Regenerate binding with 'clevis luks regen -q -d DEV -s SLOT'."
+    echo "          Bindings pinned to offline advertisement copies are"
+    echo "          refreshed instead: fresh advertisements are fetched and"
+    echo "          verified against the signing keys pinned in the binding"
     echo
     exit "${1}"
 }
@@ -218,10 +617,37 @@ if [ -z "${QOPT}" ] && [ -z "${ROPT}" ]; then
 fi
 
 if [ "${ROPT}" = "regen" ]; then
-    if ! EXE="$(command -v clevis-luks-regen)" || [ -z "${EXE}" ]; then
-        echo "Unable to find clevis luks regen" >&2
+    # A binding pinned to offline advertisement copies cannot be healed
+    # by a plain regen: it would replay the frozen copies and keep the
+    # rotated key IDs. Refresh the copies instead, verified against the
+    # signing keys frozen in the binding.
+    refresh_rc=0
+    REPORT_REFRESH_CFG=
+    report_refresh_offline_adv "${data64}" || refresh_rc=$?
+    if [ "${refresh_rc}" = "0" ]; then
+        echo "Refreshing the advertisements pinned in the binding (${DEV}:${SLT})..." >&2
+        if ! clevis luks edit -d "${DEV}" -s "${SLT}" -c "${REPORT_REFRESH_CFG}"; then
+            echo "Unable to refresh the binding in ${DEV}:${SLT}" >&2
+            exit 1
+        fi
+    elif [ "${refresh_rc}" = "2" ]; then
+        # The diagnostic was already displayed by the refresh check.
+        exit 1
+    else
+        if ! EXE="$(command -v clevis-luks-regen)" || [ -z "${EXE}" ]; then
+            echo "Unable to find clevis luks regen" >&2
+            exit 1
+        fi
+        if ! "${EXE}" -q -d "${DEV}" -s "${SLT}"; then
+            exit 1
+        fi
+    fi
+    # Success requires that the reported stale keys were actually
+    # replaced: the rebinding must not keep any key ID this report
+    # flagged as rotated.
+    if ! verify_report_keys_replaced "${keys}"; then
         exit 1
     fi
-    exec "${EXE}" -q -d "${DEV}" -s "${SLT}"
+    exit 0
 fi
 exit 1

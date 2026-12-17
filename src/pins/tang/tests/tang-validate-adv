@@ -140,6 +140,21 @@ echo '{' > "${CASES}"/adv-bad-02
 echo "foobar" > "${CASES}"/adv-bad-03
 tang_get_adv "${port}" "${CASES}"/adv-good-01
 
+# An advertisement carrying private key material must be rejected: the
+# JWE header is stored in cleartext in the LUKS metadata, so the pin
+# must not copy the private fields into a binding. key_ops is dropped
+# from the generated keys on purpose, so they stay usable and a
+# reverted check keeps binding -- and leaking -- instead of failing
+# for an unrelated reason.
+jose jwk gen -i '{"alg":"ES512"}' > "${CASES}"/priv-sig.jwk
+jose jwk gen -i '{"alg":"ECMR"}' > "${CASES}"/priv-exc.jwk
+jose fmt -j "${CASES}"/priv-sig.jwk -Od key_ops -o "${CASES}"/priv-sig.jwk
+jose fmt -j "${CASES}"/priv-exc.jwk -Od key_ops -o "${CASES}"/priv-exc.jwk
+printf '{"keys":[%s,%s]}' "$(cat "${CASES}"/priv-sig.jwk)" \
+    "$(cat "${CASES}"/priv-exc.jwk)" > "${CASES}"/priv-adv.payload
+jose jws sig -I "${CASES}"/priv-adv.payload -k "${CASES}"/priv-sig.jwk \
+    -o "${CASES}"/adv-bad-04
+
 # Tests where bind is expected to pass.
 for adv in "${CASES}"/adv-good-*; do
     STDERR="${adv}".stderr
@@ -153,3 +168,8 @@ for adv in "${CASES}"/adv-bad-*; do
     ! do_test_with_adv "${adv}" "${STDERR}"
     validate_output "${STDERR}"
 done
+
+# The private-key rejection must carry its specific diagnostic.
+grep -q "private key material ('d')" "${CASES}"/adv-bad-04.stderr \
+    || error "Expected the private key diagnostic, got:" \
+             "$(cat "${CASES}"/adv-bad-04.stderr)"
